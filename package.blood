@@ -1,0 +1,8 @@
+Package {
+    name: "blood_edf"
+    version: "0.9.0"
+    toolchain: "0.0.28"
+    caps: []
+    ffi: Ffi { symbols: ["edf_inspect", "edf_psd_json", "edf_synth_demo"] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

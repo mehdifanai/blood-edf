@@ -1,0 +1,594 @@
+namespace blood_edf
+
+pub const VERSION: str = "0.9.0"
+pub const FIXED_HEADER_BYTES: u64 = 256u64
+pub const SIGNAL_HEADER_BYTES: u64 = 256u64
+pub const MAX_SIGNALS: u64 = 4096u64
+pub const MAX_SAMPLES_PER_RECORD: u64 = 1048576u64
+pub const MAX_TOTAL_BYTES: u64 = 268435456u64
+
+/// Biosignal container format detected from the 256-byte EDF/BDF header.
+@derive(Copy, Show, Eq)
+pub enum EdfFormat {
+    Edf,
+    EdfPlusContinuous,
+    EdfPlusDiscontinuous,
+    Bdf24,
+}
+
+/// Spectral window function for Welch PSD estimation.
+@derive(Copy, Show, Eq)
+pub enum WindowKind {
+    Hann,
+    Rectangular,
+}
+
+/// Typed fail-closed error taxonomy for EDF/EDF+/BDF parsing, generation, and DSP.
+@derive(Show, Eq)
+pub enum EdfError {
+    TruncatedFile { expected_min: u64, actual: u64 },
+    InvalidVersion { detail: str },
+    InvalidHeaderField { field: str, detail: str },
+    HeaderSizeMismatch { declared: u64, expected: u64 },
+    InvalidSignalCount { count: i64 },
+    InvalidDigitalRange { channel: u64, dig_min: i64, dig_max: i64 },
+    InvalidPhysicalRange { channel: u64, detail: str },
+    InvalidSamplesPerRecord { channel: u64, value: i64 },
+    RecordLengthMismatch { expected: u64, actual: u64 },
+    Overflow { detail: str },
+    ChannelOutOfRange { channel: u64, num_signals: u64 },
+    InvalidDspParam { detail: str },
+    SourceNotFound { id: str },
+}
+
+/// Parsed 256-byte fixed header of an EDF, EDF+, or 24-bit BDF file.
+@derive(Show)
+pub struct EdfHeader {
+    pub format: EdfFormat,
+    pub version: str,
+    pub patient_id: str,
+    pub recording_id: str,
+    pub start_date: str,
+    pub start_time: str,
+    pub header_bytes: u64,
+    pub reserved: str,
+    pub num_data_records: u64,
+    pub record_duration_sec: f64,
+    pub num_signals: u64,
+    pub bytes_per_sample: u64,
+    pub bytes_per_record: u64,
+    pub total_duration_sec: f64,
+}
+
+/// Parsed per-channel metadata from the `num_signals * 256`-byte signal header section.
+@derive(Show)
+pub struct EdfSignalHeader {
+    pub index: u64,
+    pub label: str,
+    pub transducer: str,
+    pub phys_dim: str,
+    pub phys_min: f64,
+    pub phys_max: f64,
+    pub dig_min: i64,
+    pub dig_max: i64,
+    pub prefiltering: str,
+    pub samples_per_record: u64,
+    pub sample_rate_hz: f64,
+    pub record_byte_offset: u64,
+    pub total_samples: u64,
+}
+
+/// Validated EDF/EDF+/BDF structural descriptor (zero-copy over raw byte slice).
+@derive(Show)
+pub struct EdfFile {
+    pub header: EdfHeader,
+    pub signals: Vec<EdfSignalHeader>,
+}
+
+/// One-sided Welch Power Spectral Density result (`uV^2 / Hz` or `phys_dim^2 / Hz`).
+@derive(Show)
+pub struct PsdResult {
+    pub fs_hz: f64,
+    pub nperseg: u64,
+    pub num_segments: u64,
+    pub df_hz: f64,
+    pub freqs_hz: Vec<f64>,
+    pub psd: Vec<f64>,
+    pub peak_freq_hz: f64,
+    pub peak_psd: f64,
+    pub total_power: f64,
+}
+
+/// Clinical & neurophysiology spectral bandpower summary (Delta, Theta, Alpha, Beta, Tremor).
+@derive(Show)
+pub struct BandPowerSummary {
+    pub delta_power: f64,
+    pub theta_power: f64,
+    pub alpha_power: f64,
+    pub beta_power: f64,
+    pub tremor_band_power: f64,
+    pub total_power: f64,
+    pub delta_rel: f64,
+    pub theta_rel: f64,
+    pub alpha_rel: f64,
+    pub beta_rel: f64,
+    pub tremor_band_ratio: f64,
+    pub tremor_peak_hz: f64,
+    pub tremor_peak_psd: f64,
+    pub tremor_peak_to_total_ratio: f64,
+    pub dominant_band: str,
+}
+
+/// Complete channel analysis report produced via algebraic effects.
+@derive(Show)
+pub struct SpectralReport {
+    pub format: EdfFormat,
+    pub channel_index: u64,
+    pub channel_label: str,
+    pub phys_dim: str,
+    pub sample_rate_hz: f64,
+    pub total_samples: u64,
+    pub duration_sec: f64,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub mean_val: f64,
+    pub rms_val: f64,
+    pub psd: PsdResult,
+    pub bands: BandPowerSummary,
+}
+
+/// Compile-time algebraic effect abstracting the raw biosignal byte source.
+/// Pure core libraries declare `needs { SignalSourceCap }` without touching host filesystem caps.
+pub service SignalSourceCap {
+    fn source_name() -> str
+    fn read_bytes(id: str) -> Vec<u8> fails { EdfError }
+}
+
+/// Compile-time algebraic effect governing spectral analysis parameters (window & FFT size).
+pub service SpectralPolicyCap {
+    fn policy_name() -> str
+    fn window_kind() -> WindowKind
+    fn nperseg() -> u64
+    fn overlap_fraction() -> f64
+}
+
+/// Zero-capability in-memory `SignalSourceCap` layer wrapping an owned `Vec<u8>` buffer.
+pub layer InMemorySignalSourceCap(buffer: Vec<u8>): SignalSourceCap {
+    fn source_name() -> str { "in_memory_buffer" }
+    fn read_bytes(id: str) -> Vec<u8> fails { EdfError } {
+        if id.is_empty() {
+            fail .SourceNotFound { id: "(empty)" }
+        }
+        buffer.clone()
+    }
+}
+
+/// Default Welch PSD policy: periodic Hann window, `nperseg = 256`, 50% overlap.
+pub layer DefaultHannSpectralPolicy: SpectralPolicyCap {
+    fn policy_name() -> str { "hann_256_50pct" }
+    fn window_kind() -> WindowKind { .Hann }
+    fn nperseg() -> u64 { 256u64 }
+    fn overlap_fraction() -> f64 { 0.5 }
+}
+
+/// Configurable Hann Welch PSD policy with caller-chosen power-of-2 `nperseg`.
+pub layer CustomHannSpectralPolicy(seg_len: u64): SpectralPolicyCap {
+    fn policy_name() -> str { "hann_custom_50pct" }
+    fn window_kind() -> WindowKind { .Hann }
+    fn nperseg() -> u64 { seg_len }
+    fn overlap_fraction() -> f64 { 0.5 }
+}
+
+/// Format enum label string.
+pub fn format_label(fmt: EdfFormat) -> str {
+    match fmt {
+        .Edf => "EDF"
+        .EdfPlusContinuous => "EDF+C"
+        .EdfPlusDiscontinuous => "EDF+D"
+        .Bdf24 => "BDF-24"
+    }
+}
+
+/// Window enum label string.
+pub fn window_label(kind: WindowKind) -> str {
+    match kind {
+        .Hann => "hann"
+        .Rectangular => "rectangular"
+    }
+}
+
+/// End-to-end pure-Blood channel analysis orchestrated through compile-time algebraic effects.
+pub fn analyze_signal_source(
+    source_id: str,
+    channel_index: u64,
+) -> SpectralReport needs { SignalSourceCap, SpectralPolicyCap } fails { EdfError } {
+    let raw = SignalSourceCap.read_bytes(source_id)?
+    let edf = parse_edf(raw.view_of())?
+    if channel_index >= edf.header.num_signals {
+        fail .ChannelOutOfRange { channel: channel_index, num_signals: edf.header.num_signals }
+    }
+    let sig = edf.signals[channel_index].clone()
+    let samples = extract_channel_physical(edf, raw.view_of(), channel_index)?
+    let desired_nperseg = SpectralPolicyCap.nperseg()
+    let effective_nperseg = choose_effective_nperseg(samples.len(), desired_nperseg)?
+    let win = SpectralPolicyCap.window_kind()
+    let psd = welch_psd_with_window(samples.view_of(), sig.sample_rate_hz, effective_nperseg, win)?
+    let bands = extract_bandpowers(psd)
+
+    let (min_val, max_val, mean_val, rms_val) = signal_stats(samples.view_of())
+    SpectralReport {
+        format: edf.header.format,
+        channel_index,
+        channel_label: sig.label,
+        phys_dim: sig.phys_dim,
+        sample_rate_hz: sig.sample_rate_hz,
+        total_samples: samples.len(),
+        duration_sec: edf.header.total_duration_sec,
+        min_val,
+        max_val,
+        mean_val,
+        rms_val,
+        psd,
+        bands,
+    }
+}
+
+/// Choose the largest valid power-of-2 `nperseg <= desired` that fits within `sample_count`.
+pub fn choose_effective_nperseg(sample_count: u64, desired: u64) -> u64 fails { EdfError } {
+    if sample_count < 8u64 {
+        fail .InvalidDspParam { detail: "signal must contain at least 8 samples for Welch PSD" }
+    }
+    let target = if desired < 8u64 { 256u64 } else { desired }
+    let n: u64 = 8u64
+    while n * 2u64 <= target && n * 2u64 <= sample_count {
+        n = n * 2u64
+    }
+    n
+}
+
+/// Compute summary statistics (`min`, `max`, `mean`, `rms`) of a physical sample slice.
+pub fn signal_stats(samples: [f64]) -> (f64, f64, f64, f64) {
+    let n = samples.len()
+    if n == 0u64 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let lo = samples[0u64]
+    let hi = samples[0u64]
+    let sum = 0.0
+    let sum_sq = 0.0
+    for i in 0u64..n {
+        let v = samples[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        sum = sum + v
+        sum_sq = sum_sq + v * v
+    }
+    let nf = n.to_f64()
+    (lo, hi, sum / nf, std.f64.sqrt(sum_sq / nf))
+}
+
+// ============================================================================
+// Deterministic Zero-Dependency JSON Serialization (WASM & CLI)
+// ============================================================================
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2u64, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+/// Write a finite `f64` in clean decimal form with `decimals` fractional digits (0..=6).
+pub fn push_f64_json(mut out: std.bytes.Bytes, val: f64, decimals: u64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("0")
+        return ()
+    }
+    let d = if decimals > 6u64 { 6u64 } else { decimals }
+    let scale_u: u64 = 1u64
+    let k: u64 = 0u64
+    while k < d {
+        scale_u = scale_u * 10u64
+        k = k + 1u64
+    }
+    let scale_f = scale_u.to_f64()
+    let neg = val < 0.0
+    let av = std.f64.abs(val)
+    if av >= 1.0e12 {
+        if neg { out.push_byte(45u8) }
+        let clamped = if av > 9.0e15 { 9.0e15 } else { av }
+        out.push_u64(std.f64.round(clamped).to_u64())
+        return ()
+    }
+    let scaled = std.f64.round(av * scale_f).to_u64()
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    let whole = scaled / scale_u
+    let frac = scaled % scale_u
+    out.push_u64(whole)
+    if d > 0u64 && frac > 0u64 {
+        out.push_byte(46u8)
+        // Trim trailing fractional zeros for compact JSON
+        let div = scale_u / 10u64
+        let rem = frac
+        while div > 0u64 && rem > 0u64 {
+            let digit = rem / div
+            out.push_byte((48u64 + digit).to_u8())
+            rem = rem % div
+            div = div / 10u64
+        }
+    }
+}
+
+pub fn error_code(err: EdfError) -> str {
+    match err {
+        .TruncatedFile { .. } => "TRUNCATED_FILE"
+        .InvalidVersion { .. } => "INVALID_VERSION"
+        .InvalidHeaderField { .. } => "INVALID_HEADER_FIELD"
+        .HeaderSizeMismatch { .. } => "HEADER_SIZE_MISMATCH"
+        .InvalidSignalCount { .. } => "INVALID_SIGNAL_COUNT"
+        .InvalidDigitalRange { .. } => "INVALID_DIGITAL_RANGE"
+        .InvalidPhysicalRange { .. } => "INVALID_PHYSICAL_RANGE"
+        .InvalidSamplesPerRecord { .. } => "INVALID_SAMPLES_PER_RECORD"
+        .RecordLengthMismatch { .. } => "RECORD_LENGTH_MISMATCH"
+        .Overflow { .. } => "OVERFLOW"
+        .ChannelOutOfRange { .. } => "CHANNEL_OUT_OF_RANGE"
+        .InvalidDspParam { .. } => "INVALID_DSP_PARAM"
+        .SourceNotFound { .. } => "SOURCE_NOT_FOUND"
+    }
+}
+
+pub fn push_error_json(mut out: std.bytes.Bytes, err: EdfError) {
+    out.push_str("{\"ok\":false,\"error\":{\"code\":")
+    push_json_str(mut out, error_code(err))
+    out.push_str(",\"message\":")
+    push_json_str(mut out, "$err")
+    out.push_str("}}")
+}
+
+/// Serialize parsed EDF/EDF+/BDF header and channel table into JSON bytes.
+pub fn inspect_edf_bytes_into(raw: [u8], mut out: std.bytes.Bytes) {
+    try {
+        let edf = parse_edf(raw)?
+        let h = edf.header
+        out.push_str("{\"ok\":true,\"version\":")
+        push_json_str(mut out, VERSION)
+        out.push_str(",\"format\":")
+        push_json_str(mut out, format_label(h.format))
+        out.push_str(",\"fileBytes\":")
+        out.push_u64(raw.len())
+        out.push_str(",\"header\":{\"version\":")
+        push_json_str(mut out, h.version)
+        out.push_str(",\"patientId\":")
+        push_json_str(mut out, h.patient_id)
+        out.push_str(",\"recordingId\":")
+        push_json_str(mut out, h.recording_id)
+        out.push_str(",\"startDate\":")
+        push_json_str(mut out, h.start_date)
+        out.push_str(",\"startTime\":")
+        push_json_str(mut out, h.start_time)
+        out.push_str(",\"headerBytes\":")
+        out.push_u64(h.header_bytes)
+        out.push_str(",\"reserved\":")
+        push_json_str(mut out, h.reserved)
+        out.push_str(",\"numDataRecords\":")
+        out.push_u64(h.num_data_records)
+        out.push_str(",\"recordDurationSec\":")
+        push_f64_json(mut out, h.record_duration_sec, 6u64)
+        out.push_str(",\"totalDurationSec\":")
+        push_f64_json(mut out, h.total_duration_sec, 6u64)
+        out.push_str(",\"numSignals\":")
+        out.push_u64(h.num_signals)
+        out.push_str(",\"bytesPerSample\":")
+        out.push_u64(h.bytes_per_sample)
+        out.push_str(",\"bytesPerRecord\":")
+        out.push_u64(h.bytes_per_record)
+        out.push_str("},\"signals\":[")
+        for i in 0u64..edf.signals.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let s = edf.signals[i].clone()
+            out.push_str("{\"index\":")
+            out.push_u64(s.index)
+            out.push_str(",\"label\":")
+            push_json_str(mut out, s.label)
+            out.push_str(",\"transducer\":")
+            push_json_str(mut out, s.transducer)
+            out.push_str(",\"physDim\":")
+            push_json_str(mut out, s.phys_dim)
+            out.push_str(",\"physMin\":")
+            push_f64_json(mut out, s.phys_min, 4u64)
+            out.push_str(",\"physMax\":")
+            push_f64_json(mut out, s.phys_max, 4u64)
+            out.push_str(",\"digMin\":")
+            out.push_i64(s.dig_min)
+            out.push_str(",\"digMax\":")
+            out.push_i64(s.dig_max)
+            out.push_str(",\"prefiltering\":")
+            push_json_str(mut out, s.prefiltering)
+            out.push_str(",\"samplesPerRecord\":")
+            out.push_u64(s.samples_per_record)
+            out.push_str(",\"sampleRateHz\":")
+            push_f64_json(mut out, s.sample_rate_hz, 4u64)
+            out.push_str(",\"totalSamples\":")
+            out.push_u64(s.total_samples)
+            out.push_byte(125u8)
+        }
+        out.push_str("]}")
+    } catch {
+        e => push_error_json(mut out, e)
+    }
+}
+
+/// Run Welch PSD + clinical bandpower + waveform preview on channel `channel` and serialize to JSON.
+pub fn psd_edf_bytes_into(
+    raw: [u8],
+    channel: u64,
+    requested_nperseg: u64,
+    mut out: std.bytes.Bytes,
+) {
+    try {
+        let edf = parse_edf(raw)?
+        if channel >= edf.header.num_signals {
+            fail EdfError.ChannelOutOfRange { channel, num_signals: edf.header.num_signals }
+        }
+        let sig = edf.signals[channel].clone()
+        let samples = extract_channel_physical(edf, raw, channel)?
+        let eff_n = choose_effective_nperseg(samples.len(), requested_nperseg)?
+        let (win_kind, n_seg) = if eff_n == 256u64 {
+            provide { DefaultHannSpectralPolicy } {
+                (SpectralPolicyCap.window_kind(), SpectralPolicyCap.nperseg())
+            }
+        } else {
+            provide { CustomHannSpectralPolicy(eff_n) } {
+                (SpectralPolicyCap.window_kind(), SpectralPolicyCap.nperseg())
+            }
+        }
+        let psd = welch_psd_with_window(samples.view_of(), sig.sample_rate_hz, n_seg, win_kind)?
+        let bands = extract_bandpowers(psd)
+        let (min_val, max_val, mean_val, rms_val) = signal_stats(samples.view_of())
+        let report = SpectralReport {
+            format: edf.header.format,
+            channel_index: channel,
+            channel_label: sig.label,
+            phys_dim: sig.phys_dim,
+            sample_rate_hz: sig.sample_rate_hz,
+            total_samples: samples.len(),
+            duration_sec: edf.header.total_duration_sec,
+            min_val,
+            max_val,
+            mean_val,
+            rms_val,
+            psd,
+            bands,
+        }
+
+        // Build downsampled waveform preview (up to 400 points) for crisp SVG rendering
+        let max_preview: u64 = 400u64
+        let n_samp = samples.len()
+        let preview_count = if n_samp <= max_preview { n_samp } else { max_preview }
+
+        out.push_str("{\"ok\":true,\"format\":")
+        push_json_str(mut out, format_label(report.format))
+        out.push_str(",\"channelIndex\":")
+        out.push_u64(report.channel_index)
+        out.push_str(",\"channelLabel\":")
+        push_json_str(mut out, report.channel_label)
+        out.push_str(",\"physDim\":")
+        push_json_str(mut out, report.phys_dim)
+        out.push_str(",\"sampleRateHz\":")
+        push_f64_json(mut out, report.sample_rate_hz, 4u64)
+        out.push_str(",\"totalSamples\":")
+        out.push_u64(report.total_samples)
+        out.push_str(",\"durationSec\":")
+        push_f64_json(mut out, report.duration_sec, 4u64)
+        out.push_str(",\"stats\":{\"min\":")
+        push_f64_json(mut out, report.min_val, 4u64)
+        out.push_str(",\"max\":")
+        push_f64_json(mut out, report.max_val, 4u64)
+        out.push_str(",\"mean\":")
+        push_f64_json(mut out, report.mean_val, 4u64)
+        out.push_str(",\"rms\":")
+        push_f64_json(mut out, report.rms_val, 4u64)
+        out.push_str("},\"welch\":{\"nperseg\":")
+        out.push_u64(report.psd.nperseg)
+        out.push_str(",\"numSegments\":")
+        out.push_u64(report.psd.num_segments)
+        out.push_str(",\"dfHz\":")
+        push_f64_json(mut out, report.psd.df_hz, 6u64)
+        out.push_str(",\"peakFreqHz\":")
+        push_f64_json(mut out, report.psd.peak_freq_hz, 4u64)
+        out.push_str(",\"peakPsd\":")
+        push_f64_json(mut out, report.psd.peak_psd, 4u64)
+        out.push_str(",\"totalPower\":")
+        push_f64_json(mut out, report.psd.total_power, 4u64)
+        out.push_str(",\"freqsHz\":[")
+        for i in 0u64..report.psd.freqs_hz.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_f64_json(mut out, report.psd.freqs_hz[i], 4u64)
+        }
+        out.push_str("],\"psd\":[")
+        for i in 0u64..report.psd.psd.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            push_f64_json(mut out, report.psd.psd[i], 4u64)
+        }
+        out.push_str("]},\"bands\":{\"delta\":")
+        push_f64_json(mut out, report.bands.delta_power, 4u64)
+        out.push_str(",\"theta\":")
+        push_f64_json(mut out, report.bands.theta_power, 4u64)
+        out.push_str(",\"alpha\":")
+        push_f64_json(mut out, report.bands.alpha_power, 4u64)
+        out.push_str(",\"beta\":")
+        push_f64_json(mut out, report.bands.beta_power, 4u64)
+        out.push_str(",\"tremorBand\":")
+        push_f64_json(mut out, report.bands.tremor_band_power, 4u64)
+        out.push_str(",\"total\":")
+        push_f64_json(mut out, report.bands.total_power, 4u64)
+        out.push_str(",\"deltaRel\":")
+        push_f64_json(mut out, report.bands.delta_rel, 4u64)
+        out.push_str(",\"thetaRel\":")
+        push_f64_json(mut out, report.bands.theta_rel, 4u64)
+        out.push_str(",\"alphaRel\":")
+        push_f64_json(mut out, report.bands.alpha_rel, 4u64)
+        out.push_str(",\"betaRel\":")
+        push_f64_json(mut out, report.bands.beta_rel, 4u64)
+        out.push_str(",\"tremorBandRatio\":")
+        push_f64_json(mut out, report.bands.tremor_band_ratio, 4u64)
+        out.push_str(",\"tremorPeakHz\":")
+        push_f64_json(mut out, report.bands.tremor_peak_hz, 4u64)
+        out.push_str(",\"tremorPeakPsd\":")
+        push_f64_json(mut out, report.bands.tremor_peak_psd, 4u64)
+        out.push_str(",\"tremorPeakToTotalRatio\":")
+        push_f64_json(mut out, report.bands.tremor_peak_to_total_ratio, 4u64)
+        out.push_str(",\"dominantBand\":")
+        push_json_str(mut out, report.bands.dominant_band)
+        out.push_str("},\"waveformPreview\":{\"sampleRateHz\":")
+        push_f64_json(mut out, sig.sample_rate_hz, 4u64)
+        out.push_str(",\"windowSec\":")
+        let two_sec_f = sig.sample_rate_hz * 2.0
+        let window_n = if !std.f64.is_finite(two_sec_f) || two_sec_f >= n_samp.to_f64() {
+            n_samp
+        } else {
+            let rounded = std.f64.round(two_sec_f).to_u64()
+            if rounded < 8u64 || rounded > n_samp {
+                n_samp
+            } else {
+                rounded
+            }
+        }
+        let window_sec = window_n.to_f64() / sig.sample_rate_hz
+        push_f64_json(mut out, window_sec, 4u64)
+        out.push_str(",\"samples\":[")
+        let pts = if window_n <= preview_count { window_n } else { preview_count }
+        for i in 0u64..pts {
+            if i > 0u64 { out.push_byte(44u8) }
+            let idx = if pts <= 1u64 {
+                0u64
+            } else {
+                (i * (window_n - 1u64)) / (pts - 1u64)
+            }
+            push_f64_json(mut out, samples[idx], 3u64)
+        }
+        out.push_str("]}}")
+    } catch {
+        e => push_error_json(mut out, e)
+    }
+}

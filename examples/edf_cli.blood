@@ -1,0 +1,55 @@
+namespace main
+
+/// Zero-capability (`caps: []`) pure-Blood native EDF / 24-bit BDF verification & self-test binary.
+/// Exercises synthetic EDF and 24-bit BDF generation, strict binary parsing, linear physical scaling,
+/// Radix-2 FFT + Hann Welch PSD, clinical bandpowers, and compile-time algebraic effects
+/// (`SignalSourceCap` + `SpectralPolicyCap`) with ZERO host capabilities (no `.Fs`, `.Net`, `.Stdio`, `.Env`, `.Clock`).
+///
+/// Build & run:
+///   blood build --release --opt 3 --lto full -o edf_cli examples/edf_cli.blood
+///   ./edf_cli   # exits 0 when all EDF, BDF-24, Welch PSD, and bandpower invariants hold
+pub fn main() -> u8 fails { blood_edf.EdfError } {
+    // 1. Synthetic 10s @ 256 Hz 2-channel tremor EDF (5.0 Hz + 10.0 Hz harmonic; zero PHI)
+    let raw_edf = blood_edf.generate_synthetic_edf(256u64, 10u64, 5.0, 10.0)?
+    let edf_report = provide {
+        blood_edf.InMemorySignalSourceCap(raw_edf),
+        blood_edf.DefaultHannSpectralPolicy,
+    } {
+        blood_edf.analyze_signal_source("synthetic_tremor_edf", 0u64)?
+    }
+    if std.f64.abs(edf_report.bands.tremor_peak_hz - 5.0) > 1.0 {
+        return 1u8
+    }
+    if edf_report.bands.tremor_band_ratio < 0.85 {
+        return 2u8
+    }
+
+    // 2. Synthetic 4s @ 256 Hz 24-bit BioSemi BDF (10.0 Hz alpha wave; zero PHI)
+    let raw_bdf = blood_edf.generate_synthetic_bdf(256u64, 4u64, 10.0, 0.0)?
+    let bdf_report = provide {
+        blood_edf.InMemorySignalSourceCap(raw_bdf),
+        blood_edf.CustomHannSpectralPolicy(256u64),
+    } {
+        blood_edf.analyze_signal_source("synthetic_alpha_bdf24", 0u64)?
+    }
+    if bdf_report.format != .Bdf24 {
+        return 3u8
+    }
+    if std.f64.abs(bdf_report.psd.peak_freq_hz - 10.0) > 1.0 {
+        return 4u8
+    }
+    if bdf_report.bands.alpha_rel < 0.85 {
+        return 5u8
+    }
+
+    // 3. Direct Radix-2 FFT impulse self-check
+    let re: Vec<f64> = Vec.filled(16u64, 0.0)
+    let im: Vec<f64> = Vec.filled(16u64, 0.0)
+    re[0u64] = 1.0
+    blood_edf.fft_radix2(mut re, mut im)?
+    if std.f64.abs(re[8u64] - 1.0) > 1.0e-12 {
+        return 6u8
+    }
+
+    0u8
+}

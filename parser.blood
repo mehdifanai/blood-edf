@@ -1,0 +1,531 @@
+namespace blood_edf
+
+/// Checked multiplication returning `EdfError.Overflow` on 64-bit unsigned overflow.
+priv fn checked_mul_u64(a: u64, b: u64, detail: str) -> u64 fails { EdfError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .Overflow { detail: detail.clone() }
+    }
+    a * b
+}
+
+/// Checked addition returning `EdfError.Overflow` on 64-bit unsigned overflow.
+priv fn checked_add_u64(a: u64, b: u64, detail: str) -> u64 fails { EdfError } {
+    if a > std.u64.MAX - b {
+        fail .Overflow { detail: detail.clone() }
+    }
+    a + b
+}
+
+/// Read an ASCII-safe slice from `raw[start..start+len]`, trimming trailing/leading spaces.
+priv fn read_ascii_trimmed(raw: [u8], start: u64, len: u64, field: str) -> str fails { EdfError } {
+    let end = checked_add_u64(start, len, field)?
+    if end > raw.len() {
+        fail .TruncatedFile { expected_min: end, actual: raw.len() }
+    }
+    let lo = start
+    let hi = end
+    while lo < hi && (raw[lo] == 32u8 || raw[lo] == 0u8 || raw[lo] == 9u8) {
+        lo = lo + 1u64
+    }
+    while hi > lo && (raw[hi - 1u64] == 32u8 || raw[hi - 1u64] == 0u8 || raw[hi - 1u64] == 9u8) {
+        hi = hi - 1u64
+    }
+    let b = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        let ch = raw[i]
+        if ch < 32u8 || ch > 126u8 {
+            fail .InvalidHeaderField { field: field.clone(), detail: "non-printable ASCII byte in header field" }
+        }
+        b.push_byte(ch)
+    }
+    let s = try { b.into_str()? } catch {
+        _ => fail .InvalidHeaderField { field: field.clone(), detail: "invalid UTF-8 in header field" }
+    }
+    s
+}
+
+/// Parse a trimmed signed integer field from an EDF/BDF header.
+priv fn parse_header_i64(raw: [u8], start: u64, len: u64, field: str) -> i64 fails { EdfError } {
+    let s = read_ascii_trimmed(raw, start, len, field)?
+    if s.is_empty() {
+        fail .InvalidHeaderField { field: field.clone(), detail: "empty integer field" }
+    }
+    let v = try { std.num.parse_i64(s)? } catch {
+        _ => fail .InvalidHeaderField { field: field.clone(), detail: "malformed integer: '$s'" }
+    }
+    v
+}
+
+/// Parse a trimmed floating-point field from an EDF/BDF header (rejects NaN/Inf).
+priv fn parse_header_f64(raw: [u8], start: u64, len: u64, field: str) -> f64 fails { EdfError } {
+    let s = read_ascii_trimmed(raw, start, len, field)?
+    if s.is_empty() {
+        fail .InvalidHeaderField { field: field.clone(), detail: "empty float field" }
+    }
+    let v = try { std.num.parse_f64(s)? } catch {
+        _ => fail .InvalidHeaderField { field: field.clone(), detail: "malformed float: '$s'" }
+    }
+    if !std.f64.is_finite(v) {
+        fail .InvalidHeaderField { field: field.clone(), detail: "non-finite float: '$s'" }
+    }
+    v
+}
+
+/// Parse and strictly validate an EDF, EDF+ (C/D), or 24-bit BioSemi BDF binary buffer.
+pub fn parse_edf(raw: [u8]) -> EdfFile fails { EdfError } {
+    if raw.len() < FIXED_HEADER_BYTES {
+        fail .TruncatedFile { expected_min: FIXED_HEADER_BYTES, actual: raw.len() }
+    }
+    if raw.len() > MAX_TOTAL_BYTES {
+        fail .Overflow { detail: "file exceeds maximum safe buffer limit (256 MiB)" }
+    }
+
+    // 1. Detect 16-bit EDF/EDF+ vs 24-bit BDF from bytes [0..8]
+    let is_bdf = raw[0u64] == 255u8
+        && raw[1u64] == 66u8
+        && raw[2u64] == 73u8
+        && raw[3u64] == 79u8
+        && raw[4u64] == 83u8
+        && raw[5u64] == 69u8
+        && raw[6u64] == 77u8
+        && raw[7u64] == 73u8
+
+    let version_str = if is_bdf {
+        "BIOSEMI"
+    } else {
+        let v = read_ascii_trimmed(raw, 0u64, 8u64, "version")?
+        if v != "0" {
+            fail .InvalidVersion { detail: "expected EDF version '0' or 0xFF+'BIOSEMI' BDF magic, got '$v'" }
+        }
+        v
+    }
+
+    let patient_id = read_ascii_trimmed(raw, 8u64, 80u64, "patient_id")?
+    let recording_id = read_ascii_trimmed(raw, 88u64, 80u64, "recording_id")?
+    let start_date = read_ascii_trimmed(raw, 168u64, 8u64, "start_date")?
+    let start_time = read_ascii_trimmed(raw, 176u64, 8u64, "start_time")?
+    let header_bytes_i = parse_header_i64(raw, 184u64, 8u64, "header_bytes")?
+    let reserved = read_ascii_trimmed(raw, 192u64, 44u64, "reserved")?
+    let num_records_i = parse_header_i64(raw, 236u64, 8u64, "num_data_records")?
+    let record_duration_sec = parse_header_f64(raw, 244u64, 8u64, "record_duration_sec")?
+    let num_signals_i = parse_header_i64(raw, 252u64, 4u64, "num_signals")?
+
+    // 2. Strict header invariants
+    if num_signals_i <= 0 || num_signals_i.to_u64() > MAX_SIGNALS {
+        fail .InvalidSignalCount { count: num_signals_i }
+    }
+    let num_signals = num_signals_i.to_u64()
+
+    let expected_header_bytes = checked_mul_u64(num_signals + 1u64, SIGNAL_HEADER_BYTES, "header_bytes")?
+    if header_bytes_i < 0 || header_bytes_i.to_u64() != expected_header_bytes {
+        let decl = if header_bytes_i < 0 { 0u64 } else { header_bytes_i.to_u64() }
+        fail .HeaderSizeMismatch { declared: decl, expected: expected_header_bytes }
+    }
+    if raw.len() < expected_header_bytes {
+        fail .TruncatedFile { expected_min: expected_header_bytes, actual: raw.len() }
+    }
+    if num_records_i <= 0 {
+        fail .InvalidHeaderField { field: "num_data_records", detail: "must be positive (>= 1)" }
+    }
+    let num_data_records = num_records_i.to_u64()
+
+    if record_duration_sec <= 0.0 || !std.f64.is_finite(record_duration_sec) {
+        fail .InvalidHeaderField { field: "record_duration_sec", detail: "must be finite and > 0" }
+    }
+
+    let format = if is_bdf {
+        EdfFormat.Bdf24
+    } else if reserved.starts_with("EDF+C") {
+        EdfFormat.EdfPlusContinuous
+    } else if reserved.starts_with("EDF+D") {
+        EdfFormat.EdfPlusDiscontinuous
+    } else {
+        EdfFormat.Edf
+    }
+    let bytes_per_sample: u64 = if is_bdf { 3u64 } else { 2u64 }
+
+    // 3. Columnar signal header section offsets
+    let ns = num_signals
+    let off_label: u64 = 256u64
+    let off_transducer = off_label + ns * 16u64
+    let off_phys_dim = off_transducer + ns * 80u64
+    let off_phys_min = off_phys_dim + ns * 8u64
+    let off_phys_max = off_phys_min + ns * 8u64
+    let off_dig_min = off_phys_max + ns * 8u64
+    let off_dig_max = off_dig_min + ns * 8u64
+    let off_prefilt = off_dig_max + ns * 8u64
+    let off_spr = off_prefilt + ns * 80u64
+
+    let dig_lower_limit: i64 = if is_bdf { -8388608 } else { -32768 }
+    let dig_upper_limit: i64 = if is_bdf { 8388607 } else { 32767 }
+
+    let signals: Vec<EdfSignalHeader> = Vec.with_capacity(ns)
+    let bytes_per_record: u64 = 0u64
+
+    for s in 0u64..ns {
+        let label = read_ascii_trimmed(raw, off_label + s * 16u64, 16u64, "signal.label")?
+        let transducer = read_ascii_trimmed(raw, off_transducer + s * 80u64, 80u64, "signal.transducer")?
+        let phys_dim = read_ascii_trimmed(raw, off_phys_dim + s * 8u64, 8u64, "signal.phys_dim")?
+        let phys_min = parse_header_f64(raw, off_phys_min + s * 8u64, 8u64, "signal.phys_min")?
+        let phys_max = parse_header_f64(raw, off_phys_max + s * 8u64, 8u64, "signal.phys_max")?
+        let dig_min = parse_header_i64(raw, off_dig_min + s * 8u64, 8u64, "signal.dig_min")?
+        let dig_max = parse_header_i64(raw, off_dig_max + s * 8u64, 8u64, "signal.dig_max")?
+        let prefiltering = read_ascii_trimmed(raw, off_prefilt + s * 80u64, 80u64, "signal.prefiltering")?
+        let spr_i = parse_header_i64(raw, off_spr + s * 8u64, 8u64, "signal.samples_per_record")?
+
+        if dig_max <= dig_min || dig_min < dig_lower_limit || dig_max > dig_upper_limit {
+            fail .InvalidDigitalRange { channel: s, dig_min, dig_max }
+        }
+        if phys_max == phys_min {
+            fail .InvalidPhysicalRange { channel: s, detail: "phys_max equals phys_min" }
+        }
+        if spr_i <= 0 || spr_i.to_u64() > MAX_SAMPLES_PER_RECORD {
+            fail .InvalidSamplesPerRecord { channel: s, value: spr_i }
+        }
+        let spr = spr_i.to_u64()
+        let sig_bytes = checked_mul_u64(spr, bytes_per_sample, "signal bytes per record")?
+        let total_samples = checked_mul_u64(spr, num_data_records, "signal total samples")?
+        let sample_rate_hz = spr.to_f64() / record_duration_sec
+
+        signals.push(EdfSignalHeader {
+            index: s,
+            label,
+            transducer,
+            phys_dim,
+            phys_min,
+            phys_max,
+            dig_min,
+            dig_max,
+            prefiltering,
+            samples_per_record: spr,
+            sample_rate_hz,
+            record_byte_offset: bytes_per_record,
+            total_samples,
+        })
+        bytes_per_record = checked_add_u64(bytes_per_record, sig_bytes, "bytes_per_record")?
+    }
+
+    // 4. Exact payload byte-length validation
+    let data_bytes = checked_mul_u64(num_data_records, bytes_per_record, "data payload bytes")?
+    let expected_total_bytes = checked_add_u64(expected_header_bytes, data_bytes, "expected total bytes")?
+    if raw.len() < expected_total_bytes {
+        fail .TruncatedFile { expected_min: expected_total_bytes, actual: raw.len() }
+    }
+    if raw.len() > expected_total_bytes {
+        fail .RecordLengthMismatch { expected: expected_total_bytes, actual: raw.len() }
+    }
+
+    let header = EdfHeader {
+        format,
+        version: version_str,
+        patient_id,
+        recording_id,
+        start_date,
+        start_time,
+        header_bytes: expected_header_bytes,
+        reserved,
+        num_data_records,
+        record_duration_sec,
+        num_signals,
+        bytes_per_sample,
+        bytes_per_record,
+        total_duration_sec: num_data_records.to_f64() * record_duration_sec,
+    }
+    EdfFile { header, signals }
+}
+
+/// Extract linearly calibrated physical `f64` samples for `channel_index`
+/// from 16-bit LE two's complement (EDF/EDF+) or 24-bit LE two's complement (BDF).
+pub fn extract_channel_physical(
+    edf: EdfFile,
+    raw: [u8],
+    channel_index: u64,
+) -> Vec<f64> fails { EdfError } {
+    if channel_index >= edf.header.num_signals {
+        fail .ChannelOutOfRange { channel: channel_index, num_signals: edf.header.num_signals }
+    }
+    let h = edf.header
+    let sig = edf.signals[channel_index].clone()
+    let expected_total = checked_add_u64(
+        h.header_bytes,
+        checked_mul_u64(h.num_data_records, h.bytes_per_record, "record data size")?,
+        "total file size",
+    )?
+    if raw.len() < expected_total {
+        fail .TruncatedFile { expected_min: expected_total, actual: raw.len() }
+    }
+
+    let out: Vec<f64> = Vec.with_capacity(sig.total_samples)
+    let gain = (sig.phys_max - sig.phys_min) / (sig.dig_max - sig.dig_min).to_f64()
+    let dig_min_f = sig.dig_min.to_f64()
+    let phys_min = sig.phys_min
+    let is_bdf = h.bytes_per_sample == 3u64
+    let spr = sig.samples_per_record
+    let bpr = h.bytes_per_record
+    let ch_off = sig.record_byte_offset
+    let base_data = h.header_bytes
+
+    for r in 0u64..h.num_data_records {
+        let rec_start = base_data + r * bpr + ch_off
+        if is_bdf {
+            for k in 0u64..spr {
+                let p = rec_start + k * 3u64
+                let b0 = raw[p].to_u32()
+                let b1 = raw[p + 1u64].to_u32()
+                let b2 = raw[p + 2u64].to_u32()
+                let u = b0 | (b1 << 8u32) | (b2 << 16u32)
+                let dig: i64 = if u >= 8388608u32 {
+                    u.to_i64() - 16777216
+                } else {
+                    u.to_i64()
+                }
+                let phys = phys_min + (dig.to_f64() - dig_min_f) * gain
+                out.push(phys)
+            }
+        } else {
+            for k in 0u64..spr {
+                let p = rec_start + k * 2u64
+                let lo = raw[p].to_u32()
+                let hi = raw[p + 1u64].to_u32()
+                let u = lo | (hi << 8u32)
+                let dig: i64 = if u >= 32768u32 {
+                    u.to_i64() - 65536
+                } else {
+                    u.to_i64()
+                }
+                let phys = phys_min + (dig.to_f64() - dig_min_f) * gain
+                out.push(phys)
+            }
+        }
+    }
+    out
+}
+
+/// Push an ASCII string padded on the right with spaces (`0x20`) to exact `width` bytes.
+priv fn push_ascii_padded(mut b: std.bytes.Bytes, text: str, width: u64) {
+    let raw = std.bytes.of_str(text)
+    let n = if raw.len() < width { raw.len() } else { width }
+    for i in 0u64..n {
+        b.push_byte(raw[i])
+    }
+    for _ in n..width {
+        b.push_byte(32u8)
+    }
+}
+
+/// Format an `i64` into an ASCII string padded with trailing spaces to `width`.
+priv fn push_i64_padded(mut b: std.bytes.Bytes, val: i64, width: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_i64(val)
+    let s = tmp.into_str_lossy()
+    push_ascii_padded(mut b, s, width)
+}
+
+/// Format an `u64` into an ASCII string padded with trailing spaces to `width`.
+priv fn push_u64_padded(mut b: std.bytes.Bytes, val: u64, width: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_u64(val)
+    let s = tmp.into_str_lossy()
+    push_ascii_padded(mut b, s, width)
+}
+
+/// Write a signed 16-bit two's complement little-endian sample.
+priv fn push_i16_le(mut b: std.bytes.Bytes, val: i64) {
+    let clamped = if val < -32768 {
+        -32768
+    } else if val > 32767 {
+        32767
+    } else {
+        val
+    }
+    let u: u32 = if clamped < 0 {
+        (clamped + 65536).to_u32()
+    } else {
+        clamped.to_u32()
+    }
+    b.push_byte((u & 255u32).to_u8())
+    b.push_byte(((u >> 8u32) & 255u32).to_u8())
+}
+
+/// Write a signed 24-bit two's complement little-endian sample.
+priv fn push_i24_le(mut b: std.bytes.Bytes, val: i64) {
+    let clamped = if val < -8388608 {
+        -8388608
+    } else if val > 8388607 {
+        8388607
+    } else {
+        val
+    }
+    let u: u32 = if clamped < 0 {
+        (clamped + 16777216).to_u32()
+    } else {
+        clamped.to_u32()
+    }
+    b.push_byte((u & 255u32).to_u8())
+    b.push_byte(((u >> 8u32) & 255u32).to_u8())
+    b.push_byte(((u >> 16u32) & 255u32).to_u8())
+}
+
+/// Generate a 100% spec-compliant 2-channel synthetic 16-bit EDF binary (`Vec<u8>`).
+/// Strictly mathematical synthetic sine waveforms (zero PHI):
+/// - Channel 0 (`SYNTH CH1`): `100.0 * sin(2*pi*freq1*t) + 40.0 * sin(2*pi*freq2*t)` (when `freq2 > 0`)
+/// - Channel 1 (`SYNTH CH2`): `80.0 * cos(2*pi*freq1*t) + 30.0 * sin(2*pi*(freq2 + 2.0)*t)`
+pub fn generate_synthetic_edf(
+    sample_rate_hz: u64,
+    duration_sec: u64,
+    freq1_hz: f64,
+    freq2_hz: f64,
+) -> Vec<u8> fails { EdfError } {
+    if sample_rate_hz < 16u64 || sample_rate_hz > 16384u64 {
+        fail .InvalidDspParam { detail: "sample_rate_hz must be between 16 and 16384" }
+    }
+    if duration_sec < 1u64 || duration_sec > 300u64 {
+        fail .InvalidDspParam { detail: "duration_sec must be between 1 and 300" }
+    }
+    if !std.f64.is_finite(freq1_hz) || freq1_hz < 0.0 || !std.f64.is_finite(freq2_hz) || freq2_hz < 0.0 {
+        fail .InvalidDspParam { detail: "frequencies must be finite and >= 0" }
+    }
+
+    let ns: u64 = 2u64
+    let header_bytes: u64 = (ns + 1u64) * 256u64
+    let data_bytes = duration_sec * ns * sample_rate_hz * 2u64
+    let out = std.bytes.Bytes.with_capacity(header_bytes + data_bytes)
+
+    // Fixed 256-byte EDF header
+    push_ascii_padded(mut out, "0", 8u64)
+    push_ascii_padded(mut out, "X X X X SYNTHETIC_WAVEFORM", 80u64)
+    push_ascii_padded(mut out, "Startdate 01-JAN-2026 X X blood-edf-0.9.0", 80u64)
+    push_ascii_padded(mut out, "01.01.26", 8u64)
+    push_ascii_padded(mut out, "00.00.00", 8u64)
+    push_u64_padded(mut out, header_bytes, 8u64)
+    push_ascii_padded(mut out, "", 44u64)
+    push_u64_padded(mut out, duration_sec, 8u64)
+    push_ascii_padded(mut out, "1", 8u64)
+    push_u64_padded(mut out, ns, 4u64)
+
+    // Signal headers (columnar for 2 channels)
+    push_ascii_padded(mut out, "SYNTH CH1", 16u64)
+    push_ascii_padded(mut out, "SYNTH CH2", 16u64)
+    push_ascii_padded(mut out, "Synthetic sinusoidal oscillator", 80u64)
+    push_ascii_padded(mut out, "Synthetic quadrature oscillator", 80u64)
+    push_ascii_padded(mut out, "uV", 8u64)
+    push_ascii_padded(mut out, "uV", 8u64)
+    push_ascii_padded(mut out, "-200", 8u64)
+    push_ascii_padded(mut out, "-200", 8u64)
+    push_ascii_padded(mut out, "200", 8u64)
+    push_ascii_padded(mut out, "200", 8u64)
+    push_i64_padded(mut out, -32768, 8u64)
+    push_i64_padded(mut out, -32768, 8u64)
+    push_i64_padded(mut out, 32767, 8u64)
+    push_i64_padded(mut out, 32767, 8u64)
+    push_ascii_padded(mut out, "None (synthetic)", 80u64)
+    push_ascii_padded(mut out, "None (synthetic)", 80u64)
+    push_u64_padded(mut out, sample_rate_hz, 8u64)
+    push_u64_padded(mut out, sample_rate_hz, 8u64)
+    push_ascii_padded(mut out, "", 32u64)
+    push_ascii_padded(mut out, "", 32u64)
+
+    // Data records (1 second per record, interleaved by channel per EDF spec)
+    let fs_f = sample_rate_hz.to_f64()
+    let tau = std.f64.TAU
+    let phys_min = -200.0
+    let inv_phys_span = 1.0 / 400.0
+    let dig_min_f = -32768.0
+    let dig_span_f = 65535.0
+    let has_f2 = freq2_hz > 0.0
+
+    for rec in 0u64..duration_sec {
+        let base_sample = rec * sample_rate_hz
+        // Channel 0 samples
+        for k in 0u64..sample_rate_hz {
+            let t = (base_sample + k).to_f64() / fs_f
+            let v1 = 100.0 * std.f64.sin(tau * freq1_hz * t)
+            let v2 = if has_f2 { 40.0 * std.f64.sin(tau * freq2_hz * t) } else { 0.0 }
+            let phys = std.f64.clamp(v1 + v2, -200.0, 200.0)
+            let dig = std.f64.round(dig_min_f + (phys - phys_min) * inv_phys_span * dig_span_f).to_i64()
+            push_i16_le(mut out, dig)
+        }
+        // Channel 1 samples
+        for k in 0u64..sample_rate_hz {
+            let t = (base_sample + k).to_f64() / fs_f
+            let v1 = 80.0 * std.f64.cos(tau * freq1_hz * t)
+            let v2 = if has_f2 { 30.0 * std.f64.sin(tau * (freq2_hz + 2.0) * t) } else { 0.0 }
+            let phys = std.f64.clamp(v1 + v2, -200.0, 200.0)
+            let dig = std.f64.round(dig_min_f + (phys - phys_min) * inv_phys_span * dig_span_f).to_i64()
+            push_i16_le(mut out, dig)
+        }
+    }
+    out.into_vec()
+}
+
+/// Generate a 100% spec-compliant 1-channel synthetic 24-bit BioSemi BDF binary (`Vec<u8>`).
+pub fn generate_synthetic_bdf(
+    sample_rate_hz: u64,
+    duration_sec: u64,
+    freq1_hz: f64,
+    freq2_hz: f64,
+) -> Vec<u8> fails { EdfError } {
+    if sample_rate_hz < 16u64 || sample_rate_hz > 16384u64 {
+        fail .InvalidDspParam { detail: "sample_rate_hz must be between 16 and 16384" }
+    }
+    if duration_sec < 1u64 || duration_sec > 300u64 {
+        fail .InvalidDspParam { detail: "duration_sec must be between 1 and 300" }
+    }
+    if !std.f64.is_finite(freq1_hz) || freq1_hz < 0.0 || !std.f64.is_finite(freq2_hz) || freq2_hz < 0.0 {
+        fail .InvalidDspParam { detail: "frequencies must be finite and >= 0" }
+    }
+
+    let ns: u64 = 1u64
+    let header_bytes: u64 = (ns + 1u64) * 256u64
+    let data_bytes = duration_sec * ns * sample_rate_hz * 3u64
+    let out = std.bytes.Bytes.with_capacity(header_bytes + data_bytes)
+
+    // Fixed 256-byte BDF header (0xFF + "BIOSEMI")
+    out.push_byte(255u8)
+    out.push_str("BIOSEMI")
+    push_ascii_padded(mut out, "X X X X SYNTHETIC_BDF24", 80u64)
+    push_ascii_padded(mut out, "Startdate 01-JAN-2026 X X blood-edf-0.9.0", 80u64)
+    push_ascii_padded(mut out, "01.01.26", 8u64)
+    push_ascii_padded(mut out, "00.00.00", 8u64)
+    push_u64_padded(mut out, header_bytes, 8u64)
+    push_ascii_padded(mut out, "24BIT", 44u64)
+    push_u64_padded(mut out, duration_sec, 8u64)
+    push_ascii_padded(mut out, "1", 8u64)
+    push_u64_padded(mut out, ns, 4u64)
+
+    // Signal header (1 channel)
+    push_ascii_padded(mut out, "BDF24 CH1", 16u64)
+    push_ascii_padded(mut out, "Synthetic 24-bit oscillator", 80u64)
+    push_ascii_padded(mut out, "uV", 8u64)
+    push_ascii_padded(mut out, "-500", 8u64)
+    push_ascii_padded(mut out, "500", 8u64)
+    push_i64_padded(mut out, -8388608, 8u64)
+    push_i64_padded(mut out, 8388607, 8u64)
+    push_ascii_padded(mut out, "None (synthetic 24-bit)", 80u64)
+    push_u64_padded(mut out, sample_rate_hz, 8u64)
+    push_ascii_padded(mut out, "", 32u64)
+
+    let fs_f = sample_rate_hz.to_f64()
+    let tau = std.f64.TAU
+    let phys_min = -500.0
+    let inv_phys_span = 1.0 / 1000.0
+    let dig_min_f = -8388608.0
+    let dig_span_f = 16777215.0
+    let has_f2 = freq2_hz > 0.0
+
+    for rec in 0u64..duration_sec {
+        let base_sample = rec * sample_rate_hz
+        for k in 0u64..sample_rate_hz {
+            let t = (base_sample + k).to_f64() / fs_f
+            let v1 = 150.0 * std.f64.sin(tau * freq1_hz * t)
+            let v2 = if has_f2 { 50.0 * std.f64.sin(tau * freq2_hz * t) } else { 0.0 }
+            let phys = std.f64.clamp(v1 + v2, -500.0, 500.0)
+            let dig = std.f64.round(dig_min_f + (phys - phys_min) * inv_phys_span * dig_span_f).to_i64()
+            push_i24_le(mut out, dig)
+        }
+    }
+    out.into_vec()
+}

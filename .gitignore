@@ -1,0 +1,25 @@
+# Blood store & build outputs
+.blood/
+*.exe
+*.pdb
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+bench/*_blood
+bench/*.exe
+bench/*.pdb
+
+# OS & editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Python / Node caches
+__pycache__/
+*.pyc
+node_modules/

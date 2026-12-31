@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-edf — Zero-Capability EDF/BDF Parser &amp; Welch PSD Engine in Blood</title>
+  <meta name="description" content="Pure-Blood v0.0.28 zero-capability (caps: []) EDF, EDF+, and 24-bit BDF binary parser, Radix-2 FFT, and Welch PSD spectral engine compiled to a zero-import 87 KiB WebAssembly module.">
+  <meta property="og:title" content="blood-edf v0.9.0 — Zero-Capability EDF/BDF &amp; Welch PSD Engine">
+  <meta property="og:description" content="Strict EDF/EDF+/BDF-24 parser, Radix-2 FFT, Welch PSD, and clinical bandpower analyzer running 100% client-side in zero-import Blood WebAssembly.">
+  <meta property="og:image" content="og-card.png">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="assets/logo-mark.svg" alt="" class="brand-mark" width="24" height="24">
+        <span class="brand-name">blood-edf</span>
+        <span class="pill">v0.9.0 · caps: []</span>
+      </div>
+      <nav class="nav" aria-label="Primary">
+        <a href="#playground">Playground</a>
+        <a href="#bands">Bandpowers</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="https://github.com/mehdifanai/blood-edf" rel="noopener">GitHub</a>
+        <button type="button" id="theme-toggle" class="btn btn-ghost">Light mode</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Zero-Capability EDF/BDF Parser &amp; Welch PSD Engine</h1>
+      <p class="lead">
+        Pure-Blood (<code>v0.0.28</code>) binary parser for 16-bit EDF/EDF+ and 24-bit BioSemi BDF recordings paired with an in-place Radix-2 FFT, Hann Welch PSD estimator, and neurophysiology bandpower analyzer. Compiled to a <span class="stamp">0-import</span> WebAssembly module so biosignal files never leave your browser.
+      </p>
+
+      <div class="meta-row">
+        <span><strong>Capabilities:</strong> <code>caps: []</code> (compile-time enforced)</span>
+        <span><strong>WASM:</strong> <code id="wasm-status">loading blood_edf.wasm...</code></span>
+        <span><strong>Verification:</strong> <code>26/26</code> tests · <code>4</code> pkg/verify checks</span>
+        <span><strong>Data:</strong> Synthetic waveforms only (zero PHI)</span>
+      </div>
+    </section>
+
+    <section id="playground" class="section">
+      <div class="section-head">
+        <h2>Interactive Client-Side WASM Inspector</h2>
+        <div class="head-actions">
+          <button type="button" id="download-edf-btn" class="btn btn-ghost">Download .edf</button>
+          <button type="button" id="bench-btn" class="btn btn-primary">Run Browser Benchmark</button>
+        </div>
+      </div>
+
+      <div class="control-strip">
+        <div class="segmented" role="group" aria-label="Synthetic waveform presets">
+          <button type="button" class="seg-btn" data-preset="tremor" aria-pressed="true">Tremor 5 + 10 Hz</button>
+          <button type="button" class="seg-btn" data-preset="alpha" aria-pressed="false">EEG Alpha 10 + Delta 2 Hz</button>
+          <button type="button" class="seg-btn" data-preset="beta" aria-pressed="false">High-Beta 22 Hz</button>
+          <button type="button" class="seg-btn" data-preset="bdf24" aria-pressed="false">24-bit BDF Demo</button>
+        </div>
+
+        <div class="select-group">
+          <label class="field-label" for="channel-select">Channel</label>
+          <select id="channel-select" class="select-input">
+            <option value="0">CH 0 · SYNTH CH1</option>
+          </select>
+
+          <label class="field-label" for="nperseg-select">Welch FFT</label>
+          <select id="nperseg-select" class="select-input">
+            <option value="128">128 pts</option>
+            <option value="256" selected>256 pts</option>
+            <option value="512">512 pts</option>
+            <option value="1024">1024 pts</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="dropzone" class="dropzone" tabindex="0" role="button">
+        <input id="file-input" type="file" accept=".edf,.bdf,application/octet-stream" hidden>
+        <span class="dropzone-main">Drop any local <code>.edf</code> or <code>.bdf</code> file here, or click to inspect locally</span>
+        <span class="dropzone-sub">100% client-side in zero-import WASM · zero bytes uploaded</span>
+      </div>
+
+      <p id="run-status" class="status-line" aria-live="polite">Initializing zero-import blood_edf.wasm...</p>
+
+      <div class="ledger-panel">
+        <div class="metrics-strip" id="metrics-strip">
+          <div class="metric-cell">
+            <span class="metric-label">Format</span>
+            <span class="metric-value tabular" id="m-format">—</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Dominant Peak</span>
+            <span class="metric-value tabular" id="m-peak">—</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Tremor Peak (3–12 Hz)</span>
+            <span class="metric-value tabular accent-text" id="m-tremor-peak">—</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Tremor Peak / Total</span>
+            <span class="metric-value tabular" id="m-tremor-ratio">—</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">WASM Latency</span>
+            <span class="metric-value tabular ok-text" id="m-latency">—</span>
+          </div>
+        </div>
+
+        <div class="chart-block">
+          <div class="chart-header">
+            <h3>Time-Domain Physical Waveform</h3>
+            <span class="mono muted tabular" id="wave-meta">Waiting for WASM...</span>
+          </div>
+          <svg id="waveform-svg" class="svg-plot" viewBox="0 0 880 210" role="img" aria-label="Physical biosignal waveform plot"></svg>
+        </div>
+
+        <div class="chart-block">
+          <div class="chart-header">
+            <h3>Welch Power Spectral Density (Hann, 50% Overlap)</h3>
+            <span class="mono muted tabular" id="psd-meta">Hover spectrum bins to inspect</span>
+          </div>
+          <svg id="psd-svg" class="svg-plot" viewBox="0 0 880 250" role="img" aria-label="Welch Power Spectral Density spectrum chart"></svg>
+          <div class="band-legend" aria-label="Frequency band legend">
+            <span class="legend-item"><span class="swatch swatch-delta"></span>Delta 0.5–4 Hz</span>
+            <span class="legend-item"><span class="swatch swatch-theta"></span>Theta 4–8 Hz</span>
+            <span class="legend-item"><span class="swatch swatch-alpha"></span>Alpha 8–13 Hz</span>
+            <span class="legend-item"><span class="swatch swatch-beta"></span>Beta 13–30 Hz</span>
+            <span class="legend-item"><span class="swatch swatch-tremor"></span>Tremor 3–12 Hz zone</span>
+          </div>
+        </div>
+
+        <div id="bands" class="split-tables">
+          <div class="table-pane">
+            <h3>Clinical Bandpower Readout</h3>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Clinical bandpower table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Band</th>
+                    <th>Range (Hz)</th>
+                    <th class="num">Power</th>
+                    <th class="num">Share</th>
+                  </tr>
+                </thead>
+                <tbody id="band-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="table-pane">
+            <h3>EDF / BDF Container Header</h3>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="EDF and BDF container header table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Field</th>
+                    <th>Parsed Value</th>
+                  </tr>
+                </thead>
+                <tbody id="header-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="bench-output" class="bench-banner" hidden aria-live="polite"></div>
+    </section>
+
+    <section id="benchmarks" class="section">
+      <div class="section-head">
+        <h2>Fair Peer Benchmarks (Windows x64)</h2>
+        <span class="mono muted">10s @ 256 Hz · 11,008 B EDF · nperseg=256</span>
+      </div>
+
+      <p class="section-copy">
+        End-to-end strict EDF parse, 16-bit LE physical scaling (2,560 samples), Hann Welch PSD (19 overlapping 256-point Radix-2 FFT segments), and bandpower integration across pure-language implementations. Blood WASM timing includes ~4.4 KB JSON serialization and linear-memory copies.
+      </p>
+
+      <div class="ledger-panel bench-table-panel">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Peer benchmark results table">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Implementation</th>
+                <th>Runtime / Build</th>
+                <th class="num">Median</th>
+                <th class="num">p95</th>
+                <th class="num">Throughput</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="row-highlight">
+                <td><strong>blood-edf Native</strong></td>
+                <td><code>blood bench -O3</code></td>
+                <td class="num tabular"><strong>32.87 us</strong></td>
+                <td class="num tabular">33.44 us</td>
+                <td class="num tabular ok-text">30,424 ops/s</td>
+                <td>Pure Blood, <code>caps: []</code>, 4.4 MiB RSS</td>
+              </tr>
+              <tr>
+                <td><strong>blood-edf WASM</strong></td>
+                <td><code>blood_edf.wasm</code> (V8)</td>
+                <td class="num tabular"><strong>66.48 us</strong></td>
+                <td class="num tabular">81.16 us</td>
+                <td class="num tabular">15,043 ops/s</td>
+                <td>86.9 KiB raw (38.6 KiB br), 0 imports, incl. JSON</td>
+              </tr>
+              <tr>
+                <td>Node.js V8 JS</td>
+                <td><code>bench/peer_node.mjs</code></td>
+                <td class="num tabular">74.53 us</td>
+                <td class="num tabular">78.47 us</td>
+                <td class="num tabular">13,417 ops/s</td>
+                <td>Warmed Float64Array JIT, no JSON encoding</td>
+              </tr>
+              <tr>
+                <td>Python 3 stdlib</td>
+                <td><code>bench/peer_py.py</code></td>
+                <td class="num tabular">3,229.10 us</td>
+                <td class="num tabular">3,280.82 us</td>
+                <td class="num tabular">310 ops/s</td>
+                <td>Pure Python stdlib (<code>struct</code> + <code>math</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span><code>mehdifanai/blood-edf</code> v0.9.0 · MIT License · Blood <code>0.0.28</code></span>
+      <span>Zero host imports · Zero telemetry · 100% synthetic defaults</span>
+    </div>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

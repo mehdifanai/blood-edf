@@ -1,0 +1,67 @@
+namespace blood_edf
+
+/// Benchmark EDF binary parsing + 16-bit LE physical channel extraction (10s @ 256 Hz, 2 channels = 11 KiB).
+pub fn bench_edf_parse_extract(mut b: std.perf.Bencher) -> u64 {
+    let raw = generate_synthetic_edf(256u64, 10u64, 5.0, 10.0) ?? []
+    let acc: u64 = 0u64
+    while b.step() {
+        let len = try {
+            let edf = parse_edf(raw.view_of())?
+            let s = extract_channel_physical(edf, raw.view_of(), 0u64)?
+            s.len()
+        } catch {
+            e => {
+                let _ = error_code(e)
+                0u64
+            }
+        }
+        acc = acc + len
+    }
+    acc
+}
+
+/// Benchmark pure-Blood Radix-2 FFT + Hann Welch PSD + clinical bandpowers (2,560 samples, nperseg=256).
+pub fn bench_welch_psd_2560(mut b: std.perf.Bencher) -> u64 {
+    let samples: Vec<f64> = Vec.with_capacity(2560u64)
+    for k in 0u64..2560u64 {
+        let t = k.to_f64() / 256.0
+        samples.push(100.0 * std.f64.sin(std.f64.TAU * 5.0 * t) + 40.0 * std.f64.sin(std.f64.TAU * 10.0 * t))
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let bins = try {
+            let psd = welch_psd(samples.view_of(), 256.0, 256u64)?
+            let bands = extract_bandpowers(psd)
+            if bands.tremor_peak_hz > 0.0 { psd.psd.len() } else { 0u64 }
+        } catch {
+            e => {
+                let _ = error_code(e)
+                0u64
+            }
+        }
+        acc = acc + bins
+    }
+    acc
+}
+
+/// Benchmark full end-to-end EDF parse -> physical scaling -> Welch PSD -> bandpowers (10s @ 256 Hz).
+pub fn bench_end_to_end_edf_welch(mut b: std.perf.Bencher) -> u64 {
+    let raw = generate_synthetic_edf(256u64, 10u64, 5.0, 10.0) ?? []
+    let acc: u64 = 0u64
+    while b.step() {
+        let bins = try {
+            let edf = parse_edf(raw.view_of())?
+            let samples = extract_channel_physical(edf, raw.view_of(), 0u64)?
+            let psd = welch_psd(samples.view_of(), 256.0, 256u64)?
+            let bands = extract_bandpowers(psd)
+            if bands.tremor_peak_hz > 0.0 { samples.len() } else { 0u64 }
+        } catch {
+            e => {
+                let _ = error_code(e)
+                0u64
+            }
+        }
+        acc = acc + bins
+    }
+    acc
+}

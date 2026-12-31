@@ -1,0 +1,56 @@
+{
+  "version": "0.9.0",
+  "platform": "Windows x64",
+  "toolchain": "blood 0.0.28",
+  "workload": {
+    "description": "10s @ 256 Hz 2-channel synthetic EDF (5.0 Hz + 10.0 Hz), parse + extract ch0 + Hann Welch PSD (nperseg=256) + clinical bandpowers",
+    "fileBytes": 11008,
+    "samplesPerChannel": 2560,
+    "nperseg": 256,
+    "segments": 19
+  },
+  "wasmArtifact": {
+    "path": "docs/blood_edf.wasm",
+    "hostImports": 0,
+    "rawBytes": 89000,
+    "gzipBytes": 45288,
+    "brotliBytes": 39491
+  },
+  "results": [
+    {
+      "peer": "blood-native-O3",
+      "medianUs": 32.87,
+      "p95Us": 33.44,
+      "opsPerSec": 30424,
+      "peakRssMiB": 4.4
+    },
+    {
+      "peer": "blood-wasm-v8",
+      "medianUs": 66.48,
+      "p95Us": 81.16,
+      "opsPerSec": 15043,
+      "includesJsonSerialization": true
+    },
+    {
+      "peer": "node-v8-js",
+      "runtime": "Node.js v24.24.0",
+      "medianUs": 74.53,
+      "p95Us": 78.47,
+      "opsPerSec": 13417,
+      "includesJsonSerialization": false
+    },
+    {
+      "peer": "python3-stdlib",
+      "runtime": "Python 3.15.3",
+      "medianUs": 3229.10,
+      "p95Us": 3280.82,
+      "opsPerSec": 310,
+      "includesJsonSerialization": false
+    }
+  ],
+  "bloodMicroStages": {
+    "edfParseExtractUs": 3.15,
+    "welchPsd2560Us": 29.43,
+    "endToEndUs": 32.87
+  }
+}

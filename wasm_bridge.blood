@@ -1,0 +1,77 @@
+namespace blood_edf_wasm
+
+/// Zero-import WASM C-ABI entrypoint: inspect an EDF, EDF+, or 24-bit BDF binary buffer.
+/// Input: raw EDF/EDF+/BDF bytes in `input`.
+/// Output: writes structured JSON header + channel metadata into `out`, returning bytes written
+/// (or negative required length if `out` is too small).
+@export("edf_inspect")
+pub fn edf_inspect(input: [u8], mut out: [u8]) -> i32 {
+    let out_buf = std.bytes.Bytes.with_capacity(1024u64)
+    blood_edf.inspect_edf_bytes_into(input, mut out_buf)
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}
+
+/// Zero-import WASM C-ABI entrypoint: run physical sample extraction + Welch PSD + clinical bandpowers.
+/// Input: raw EDF/EDF+/BDF bytes in `input`, 0-based `channel`, and `nperseg` (`0` = default 256).
+/// Output: writes structured JSON (`stats`, `welch`, `bands`, `waveformPreview`) into `out`,
+/// returning bytes written (or negative required length if `out` is too small).
+@export("edf_psd_json")
+pub fn edf_psd_json(input: [u8], channel: i32, nperseg: i32, mut out: [u8]) -> i32 {
+    let ch: u64 = if channel < 0 { 0u64 } else { channel.to_u64() }
+    let seg: u64 = if nperseg <= 0 { 256u64 } else { nperseg.to_u64() }
+    let out_buf = std.bytes.Bytes.with_capacity(8192u64)
+    blood_edf.psd_edf_bytes_into(input, ch, seg, mut out_buf)
+    let n = out_buf.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, out_buf.view_of())
+    }
+    n.to_i32()
+}
+
+/// Zero-import WASM C-ABI entrypoint: generate a 100% spec-compliant synthetic 2-channel EDF binary.
+/// Frequencies are passed in milli-Hz (e.g., `5000` = `5.0 Hz`, `10000` = `10.0 Hz`).
+/// Output: writes raw `.edf` binary bytes into `out`, returning bytes written
+/// (or negative required length if `out` is too small, or `-1` on invalid parameters).
+@export("edf_synth_demo")
+pub fn edf_synth_demo(
+    fs_hz: i32,
+    duration_sec: i32,
+    freq1_milli_hz: i32,
+    freq2_milli_hz: i32,
+    mut out: [u8],
+) -> i32 {
+    if fs_hz < 16 || duration_sec < 1 || freq1_milli_hz < 0 || freq2_milli_hz < 0 {
+        return -1
+    }
+    let fs = fs_hz.to_u64()
+    let dur = duration_sec.to_u64()
+    let f1 = freq1_milli_hz.to_f64() / 1000.0
+    let f2 = freq2_milli_hz.to_f64() / 1000.0
+
+    let edf_bytes = try {
+        blood_edf.generate_synthetic_edf(fs, dur, f1, f2)?
+    } catch {
+        e => {
+            let _ = blood_edf.error_code(e)
+            return -1
+        }
+    }
+    let n = edf_bytes.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out, edf_bytes.view_of())
+    }
+    n.to_i32()
+}

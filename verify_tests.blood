@@ -1,0 +1,671 @@
+namespace blood_edf
+
+// ============================================================================
+// Helper: mutate ASCII bytes inside an owned EDF buffer for negative tests
+// ============================================================================
+
+priv fn overwrite_ascii(mut buf: Vec<u8>, offset: u64, width: u64, text: str) {
+    let raw = std.bytes.of_str(text)
+    for i in 0u64..width {
+        if i < raw.len() {
+            buf[offset + i] = raw[i]
+        } else {
+            buf[offset + i] = 32u8
+        }
+    }
+}
+
+// ============================================================================
+// 1. Formal pkg/verify Property Proofs (4 properties)
+// ============================================================================
+
+test "verify property: EDF binary parser never traps on arbitrary truncated or corrupted bytes" {
+    let base_edf = generate_synthetic_edf(64u64, 2u64, 5.0, 10.0)?
+    let base_bdf = generate_synthetic_bdf(64u64, 2u64, 5.0, 0.0)?
+
+    verify.property(seed: 901, trials: 400) { mut t =>
+        let mode = t.pick(4u64)
+        let buf: Vec<u8> = if mode == 0u64 {
+            // Pure random bytes of arbitrary length 0..1024
+            let n = t.uint_span(0u64, 1024u64)
+            let v: Vec<u8> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                v.push(t.uint_span(0u64, 255u64).to_u8())
+            }
+            v
+        } else if mode == 1u64 {
+            // Truncated valid EDF at arbitrary byte boundary
+            let cut = t.uint_span(0u64, base_edf.len() - 1u64)
+            base_edf.slice(0u64, cut)
+        } else if mode == 2u64 {
+            // Valid EDF with 1..8 random byte corruptions in header or payload
+            let v = base_edf.clone()
+            let flips = t.uint_span(1u64, 8u64)
+            for _ in 0u64..flips {
+                let pos = t.pick(v.len())
+                v[pos] = t.uint_span(0u64, 255u64).to_u8()
+            }
+            v
+        } else {
+            // Valid 24-bit BDF with truncation or byte mutations
+            let v = base_bdf.clone()
+            let pos = t.pick(v.len())
+            v[pos] = t.uint_span(0u64, 255u64).to_u8()
+            if t.pick(2u64) == 0u64 {
+                let cut = t.uint_span(0u64, v.len() - 1u64)
+                v.slice(0u64, cut)
+            } else {
+                v
+            }
+        }
+
+        // Must never trap; either parses cleanly or fails with typed EdfError
+        try {
+            let parsed = parse_edf(buf.view_of())?
+            let _ = extract_channel_physical(parsed, buf.view_of(), 0u64)?
+            true
+        } catch {
+            e => !error_code(e).is_empty()
+        }
+    }
+}
+
+test "verify property: EDF generate -> parse round-trip recovers exact metadata & signal within 0.05 uV" {
+    let rates: Vec<u64> = []
+    rates.push(64u64)
+    rates.push(128u64)
+    rates.push(256u64)
+
+    verify.property(seed: 902, trials: 60) { mut t =>
+        let fs = rates[t.pick(rates.len())]
+        let dur = t.uint_span(1u64, 3u64)
+        let f1 = t.uint_span(2u64, 20u64).to_f64() + 0.25 * t.uint_span(0u64, 3u64).to_f64()
+        let f2 = t.uint_span(0u64, 24u64).to_f64()
+
+        let raw = generate_synthetic_edf(fs, dur, f1, f2)?
+        let edf = parse_edf(raw.view_of())?
+        let ok_meta = edf.header.format == .Edf
+            && edf.header.num_signals == 2u64
+            && edf.header.num_data_records == dur
+            && edf.signals[0u64].samples_per_record == fs
+            && edf.signals[0u64].label == "SYNTH CH1"
+            && edf.signals[1u64].label == "SYNTH CH2"
+
+        let ch0 = extract_channel_physical(edf, raw.view_of(), 0u64)?
+        let ok_len = ch0.len() == fs * dur
+        let max_err = 0.0
+        let fs_f = fs.to_f64()
+        for k in 0u64..ch0.len() {
+            let tm = k.to_f64() / fs_f
+            let v1 = 100.0 * std.f64.sin(std.f64.TAU * f1 * tm)
+            let v2 = if f2 > 0.0 { 40.0 * std.f64.sin(std.f64.TAU * f2 * tm) } else { 0.0 }
+            let expected = std.f64.clamp(v1 + v2, -200.0, 200.0)
+            let err = std.f64.abs(ch0[k] - expected)
+            if err > max_err { max_err = err }
+        }
+        // 16-bit quantization step on [-200, 200] is 400/65535 ~= 0.0061 uV (< 0.05 uV)
+        ok_meta && ok_len && max_err < 0.05
+    }
+}
+
+test "verify property: pure sine wave at frequency f produces Welch PSD peak within +/- 1 frequency bin" {
+    verify.property(seed: 903, trials: 80) { mut t =>
+        let fs = 256.0
+        let nperseg: u64 = 256u64
+        let n_samples: u64 = 768u64
+        let f_target = t.uint_span(2u64, 48u64).to_f64() + 0.1 * t.uint_span(0u64, 9u64).to_f64()
+
+        let samples: Vec<f64> = Vec.with_capacity(n_samples)
+        for k in 0u64..n_samples {
+            let tm = k.to_f64() / fs
+            samples.push(100.0 * std.f64.sin(std.f64.TAU * f_target * tm))
+        }
+        let psd = welch_psd(samples.view_of(), fs, nperseg)?
+        let bin_err = std.f64.abs(psd.peak_freq_hz - f_target)
+        bin_err <= psd.df_hz + 1.0e-9 && psd.peak_psd > 0.0
+    }
+}
+
+test "verify property: Parseval energy conservation holds for fft_radix2 across randomized signals" {
+    let sizes: Vec<u64> = []
+    sizes.push(16u64)
+    sizes.push(32u64)
+    sizes.push(64u64)
+    sizes.push(128u64)
+    sizes.push(256u64)
+    sizes.push(512u64)
+
+    verify.property(seed: 904, trials: 100) { mut t =>
+        let n = sizes[t.pick(sizes.len())]
+        let re: Vec<f64> = Vec.with_capacity(n)
+        let im: Vec<f64> = Vec.with_capacity(n)
+        let time_energy = 0.0
+
+        for _ in 0u64..n {
+            let xr = (t.uint_span(0u64, 2000u64).to_i64() - 1000).to_f64() / 100.0
+            let xi = (t.uint_span(0u64, 2000u64).to_i64() - 1000).to_f64() / 100.0
+            re.push(xr)
+            im.push(xi)
+            time_energy = time_energy + xr * xr + xi * xi
+        }
+
+        fft_radix2(mut re, mut im)?
+
+        let freq_energy = 0.0
+        for k in 0u64..n {
+            freq_energy = freq_energy + re[k] * re[k] + im[k] * im[k]
+        }
+        let scaled_freq = freq_energy / n.to_f64()
+        let denom = if time_energy > 1.0 { time_energy } else { 1.0 }
+        std.f64.abs(time_energy - scaled_freq) / denom < 1.0e-9
+    }
+}
+
+// ============================================================================
+// 2. Unit Tests: EDF, EDF+C/D, 24-bit BDF Binary Parser & Scaling
+// ============================================================================
+
+test "edf: standard 2-channel synthetic header & signal metadata" {
+    let raw = generate_synthetic_edf(256u64, 4u64, 5.0, 10.0)?
+    let edf = parse_edf(raw.view_of())?
+    assert edf.header.format == .Edf
+    assert edf.header.version == "0"
+    assert edf.header.header_bytes == 768u64
+    assert edf.header.num_signals == 2u64
+    assert edf.header.num_data_records == 4u64
+    assert edf.header.bytes_per_sample == 2u64
+    assert edf.header.bytes_per_record == 1024u64
+    assert edf.signals.len() == 2u64
+    assert edf.signals[0u64].phys_dim == "uV"
+    assert edf.signals[0u64].sample_rate_hz == 256.0
+    assert edf.signals[1u64].record_byte_offset == 512u64
+    assert edf.signals[1u64].total_samples == 1024u64
+}
+
+test "edf+: detects EDF+C and EDF+D reserved flags cleanly" {
+    let raw_c = generate_synthetic_edf(128u64, 2u64, 8.0, 0.0)?
+    overwrite_ascii(mut raw_c, 192u64, 44u64, "EDF+C")
+    let edf_c = parse_edf(raw_c.view_of())?
+    assert edf_c.header.format == .EdfPlusContinuous
+    assert format_label(edf_c.header.format) == "EDF+C"
+
+    let raw_d = generate_synthetic_edf(128u64, 2u64, 8.0, 0.0)?
+    overwrite_ascii(mut raw_d, 192u64, 44u64, "EDF+D")
+    let edf_d = parse_edf(raw_d.view_of())?
+    assert edf_d.header.format == .EdfPlusDiscontinuous
+    assert format_label(edf_d.header.format) == "EDF+D"
+}
+
+test "bdf24: generates, parses, and extracts 24-bit LE two's complement within 0.001 uV" {
+    let raw = generate_synthetic_bdf(256u64, 3u64, 5.0, 10.0)?
+    assert raw[0u64] == 255u8
+    let bdf = parse_edf(raw.view_of())?
+    assert bdf.header.format == .Bdf24
+    assert bdf.header.bytes_per_sample == 3u64
+    assert bdf.header.bytes_per_record == 768u64
+    assert bdf.signals[0u64].dig_min == -8388608
+    assert bdf.signals[0u64].dig_max == 8388607
+
+    let ch = extract_channel_physical(bdf, raw.view_of(), 0u64)?
+    assert ch.len() == 768u64
+    let max_err = 0.0
+    for k in 0u64..ch.len() {
+        let tm = k.to_f64() / 256.0
+        let expected = 150.0 * std.f64.sin(std.f64.TAU * 5.0 * tm) + 50.0 * std.f64.sin(std.f64.TAU * 10.0 * tm)
+        let err = std.f64.abs(ch[k] - expected)
+        if err > max_err { max_err = err }
+    }
+    assert max_err < 0.001
+}
+
+test "bdf24: exact extreme 24-bit signed endpoints (-8388608, -1, 0, +8388607)" {
+    let raw = generate_synthetic_bdf(16u64, 1u64, 1.0, 0.0)?
+    let data_off: u64 = 512u64
+    // Sample 0 = -8388608 (0x00, 0x00, 0x80) -> phys_min = -500.0
+    raw[data_off + 0u64] = 0u8
+    raw[data_off + 1u64] = 0u8
+    raw[data_off + 2u64] = 128u8
+    // Sample 1 = -1 (0xFF, 0xFF, 0xFF)
+    raw[data_off + 3u64] = 255u8
+    raw[data_off + 4u64] = 255u8
+    raw[data_off + 5u64] = 255u8
+    // Sample 2 = 0 (0x00, 0x00, 0x00)
+    raw[data_off + 6u64] = 0u8
+    raw[data_off + 7u64] = 0u8
+    raw[data_off + 8u64] = 0u8
+    // Sample 3 = +8388607 (0xFF, 0xFF, 0x7F) -> phys_max = +500.0
+    raw[data_off + 9u64] = 255u8
+    raw[data_off + 10u64] = 255u8
+    raw[data_off + 11u64] = 127u8
+
+    let bdf = parse_edf(raw.view_of())?
+    let s = extract_channel_physical(bdf, raw.view_of(), 0u64)?
+    assert std.f64.abs(s[0u64] - (-500.0)) < 1.0e-9
+    assert s[1u64] < s[2u64]
+    assert std.f64.abs(s[3u64] - 500.0) < 1.0e-9
+}
+
+test "edf: exact extreme 16-bit signed endpoints (-32768 and +32767)" {
+    let raw = generate_synthetic_edf(16u64, 1u64, 1.0, 0.0)?
+    let data_off: u64 = 768u64
+    // Sample 0 = -32768 (0x00, 0x80) -> -200.0 uV
+    raw[data_off + 0u64] = 0u8
+    raw[data_off + 1u64] = 128u8
+    // Sample 1 = +32767 (0xFF, 0x7F) -> +200.0 uV
+    raw[data_off + 2u64] = 255u8
+    raw[data_off + 3u64] = 127u8
+
+    let edf = parse_edf(raw.view_of())?
+    let s = extract_channel_physical(edf, raw.view_of(), 0u64)?
+    assert std.f64.abs(s[0u64] - (-200.0)) < 1.0e-9
+    assert std.f64.abs(s[1u64] - 200.0) < 1.0e-9
+}
+
+// ============================================================================
+// 3. Unit Tests: Strict Validation & Error Taxonomy
+// ============================================================================
+
+test "error: rejects truncated fixed header (< 256 bytes)" {
+    let short_buf: Vec<u8> = Vec.filled(100u64, 32u8)
+    let ok = try {
+        let _ = parse_edf(short_buf.view_of())?
+        false
+    } catch {
+        EdfError.TruncatedFile { expected_min, actual } => expected_min == 256u64 && actual == 100u64
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok
+}
+
+test "error: rejects invalid version header" {
+    let raw = generate_synthetic_edf(32u64, 1u64, 5.0, 0.0)?
+    overwrite_ascii(mut raw, 0u64, 8u64, "9")
+    let ok = try {
+        let _ = parse_edf(raw.view_of())?
+        false
+    } catch {
+        EdfError.InvalidVersion { .. } => true
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok
+}
+
+test "error: rejects zero and negative num_signals" {
+    let raw0 = generate_synthetic_edf(32u64, 1u64, 5.0, 0.0)?
+    overwrite_ascii(mut raw0, 252u64, 4u64, "0")
+    let ok0 = try {
+        let _ = parse_edf(raw0.view_of())?
+        false
+    } catch {
+        EdfError.InvalidSignalCount { count } => count == 0
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok0
+
+    let raw_neg = generate_synthetic_edf(32u64, 1u64, 5.0, 0.0)?
+    overwrite_ascii(mut raw_neg, 252u64, 4u64, "-2")
+    let ok_neg = try {
+        let _ = parse_edf(raw_neg.view_of())?
+        false
+    } catch {
+        EdfError.InvalidSignalCount { count } => count == -2
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok_neg
+}
+
+test "error: rejects header_bytes != 256 * (num_signals + 1)" {
+    let raw = generate_synthetic_edf(32u64, 1u64, 5.0, 0.0)?
+    overwrite_ascii(mut raw, 184u64, 8u64, "512")
+    let ok = try {
+        let _ = parse_edf(raw.view_of())?
+        false
+    } catch {
+        EdfError.HeaderSizeMismatch { declared, expected } => declared == 512u64 && expected == 768u64
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok
+}
+
+test "error: rejects dig_max == dig_min" {
+    let raw = generate_synthetic_edf(32u64, 1u64, 5.0, 0.0)?
+    // For ns=2: off_dig_min = 256 + 2*(16+80+8+8+8) = 496; off_dig_max = 512
+    overwrite_ascii(mut raw, 496u64, 8u64, "1000")
+    overwrite_ascii(mut raw, 512u64, 8u64, "1000")
+    let ok = try {
+        let _ = parse_edf(raw.view_of())?
+        false
+    } catch {
+        EdfError.InvalidDigitalRange { channel, dig_min, dig_max } => channel == 0u64 && dig_min == 1000 && dig_max == 1000
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok
+}
+
+test "error: rejects phys_max == phys_min" {
+    let raw = generate_synthetic_edf(32u64, 1u64, 5.0, 0.0)?
+    // For ns=2: off_phys_min = 256 + 2*(16+80+8) = 464; off_phys_max = 480
+    overwrite_ascii(mut raw, 464u64, 8u64, "100")
+    overwrite_ascii(mut raw, 480u64, 8u64, "100")
+    let ok = try {
+        let _ = parse_edf(raw.view_of())?
+        false
+    } catch {
+        EdfError.InvalidPhysicalRange { channel, .. } => channel == 0u64
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok
+}
+
+test "error: rejects samples_per_record <= 0" {
+    let raw = generate_synthetic_edf(32u64, 1u64, 5.0, 0.0)?
+    // For ns=2: off_spr = 256 + 2*(16+80+8+8+8+8+8+80) = 688
+    overwrite_ascii(mut raw, 688u64, 8u64, "0")
+    let ok = try {
+        let _ = parse_edf(raw.view_of())?
+        false
+    } catch {
+        EdfError.InvalidSamplesPerRecord { channel, value } => channel == 0u64 && value == 0
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok
+}
+
+test "error: rejects record_duration_sec <= 0" {
+    let raw = generate_synthetic_edf(32u64, 1u64, 5.0, 0.0)?
+    overwrite_ascii(mut raw, 244u64, 8u64, "0")
+    let ok = try {
+        let _ = parse_edf(raw.view_of())?
+        false
+    } catch {
+        EdfError.InvalidHeaderField { field, .. } => field == "record_duration_sec"
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok
+}
+
+test "error: rejects truncated payload and trailing extra bytes" {
+    let raw = generate_synthetic_edf(64u64, 2u64, 5.0, 0.0)?
+    let truncated = raw.slice(0u64, raw.len() - 4u64)
+    let ok_trunc = try {
+        let _ = parse_edf(truncated.view_of())?
+        false
+    } catch {
+        EdfError.TruncatedFile { .. } => true
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok_trunc
+
+    let extra = raw.clone()
+    extra.push(0u8)
+    extra.push(0u8)
+    let ok_extra = try {
+        let _ = parse_edf(extra.view_of())?
+        false
+    } catch {
+        EdfError.RecordLengthMismatch { expected, actual } => expected == raw.len() && actual == raw.len() + 2u64
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok_extra
+}
+
+test "error: rejects out-of-range channel index" {
+    let raw = generate_synthetic_edf(64u64, 1u64, 5.0, 0.0)?
+    let edf = parse_edf(raw.view_of())?
+    let ok = try {
+        let _ = extract_channel_physical(edf, raw.view_of(), 5u64)?
+        false
+    } catch {
+        EdfError.ChannelOutOfRange { channel, num_signals } => channel == 5u64 && num_signals == 2u64
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert ok
+}
+
+// ============================================================================
+// 4. Unit Tests: Radix-2 FFT, Welch PSD, Clinical Bandpowers & Effects
+// ============================================================================
+
+test "dsp: fft_radix2 unit impulse gives flat spectrum & rejects non-power-of-two" {
+    let re: Vec<f64> = Vec.filled(16u64, 0.0)
+    let im: Vec<f64> = Vec.filled(16u64, 0.0)
+    re[0u64] = 1.0
+    fft_radix2(mut re, mut im)?
+    for k in 0u64..16u64 {
+        assert std.f64.abs(re[k] - 1.0) < 1.0e-12
+        assert std.f64.abs(im[k]) < 1.0e-12
+    }
+
+    let bad_re: Vec<f64> = Vec.filled(12u64, 0.0)
+    let bad_im: Vec<f64> = Vec.filled(12u64, 0.0)
+    let rejected = try {
+        fft_radix2(mut bad_re, mut bad_im)?
+        false
+    } catch {
+        EdfError.InvalidDspParam { .. } => true
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert rejected
+}
+
+test "dsp: welch_psd validates fs, nperseg, and minimum length" {
+    let short_sig: Vec<f64> = Vec.filled(32u64, 0.0)
+    let bad_len = try {
+        let _ = welch_psd(short_sig.view_of(), 256.0, 256u64)?
+        false
+    } catch {
+        EdfError.InvalidDspParam { .. } => true
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert bad_len
+
+    let ok_sig: Vec<f64> = Vec.filled(256u64, 1.0)
+    let bad_fs = try {
+        let _ = welch_psd(ok_sig.view_of(), 0.0, 64u64)?
+        false
+    } catch {
+        EdfError.InvalidDspParam { .. } => true
+        e => {
+            let _ = error_code(e)
+            false
+        }
+    }
+    assert bad_fs
+}
+
+test "dsp: clinical bandpowers classify Tremor (5+10 Hz), Delta (2 Hz), Alpha (10 Hz), Beta (22 Hz)" {
+    // 1. Tremor 5.0 Hz + 10.0 Hz harmonic
+    let raw_tr = generate_synthetic_edf(256u64, 6u64, 5.0, 10.0)?
+    let edf_tr = parse_edf(raw_tr.view_of())?
+    let sig_tr = extract_channel_physical(edf_tr, raw_tr.view_of(), 0u64)?
+    let psd_tr = welch_psd(sig_tr.view_of(), 256.0, 256u64)?
+    let bands_tr = extract_bandpowers(psd_tr)
+    assert std.f64.abs(bands_tr.tremor_peak_hz - 5.0) <= 1.0
+    assert bands_tr.tremor_band_ratio > 0.90
+    assert bands_tr.tremor_peak_to_total_ratio > 0.60
+
+    // 2. Delta (2.0 Hz)
+    let raw_de = generate_synthetic_edf(256u64, 6u64, 2.0, 0.0)?
+    let edf_de = parse_edf(raw_de.view_of())?
+    let sig_de = extract_channel_physical(edf_de, raw_de.view_of(), 0u64)?
+    let bands_de = extract_bandpowers(welch_psd(sig_de.view_of(), 256.0, 256u64)?)
+    assert bands_de.dominant_band == "Delta (0.5-4 Hz)"
+    assert bands_de.delta_rel > 0.85
+
+    // 3. Alpha (10.0 Hz)
+    let raw_al = generate_synthetic_edf(256u64, 6u64, 10.0, 0.0)?
+    let edf_al = parse_edf(raw_al.view_of())?
+    let sig_al = extract_channel_physical(edf_al, raw_al.view_of(), 0u64)?
+    let bands_al = extract_bandpowers(welch_psd(sig_al.view_of(), 256.0, 256u64)?)
+    assert bands_al.dominant_band == "Alpha (8-13 Hz)"
+    assert bands_al.alpha_rel > 0.85
+
+    // 4. Beta (22.0 Hz)
+    let raw_be = generate_synthetic_edf(256u64, 6u64, 22.0, 0.0)?
+    let edf_be = parse_edf(raw_be.view_of())?
+    let sig_be = extract_channel_physical(edf_be, raw_be.view_of(), 0u64)?
+    let bands_be = extract_bandpowers(welch_psd(sig_be.view_of(), 256.0, 256u64)?)
+    assert bands_be.dominant_band == "Beta (13-30 Hz)"
+    assert bands_be.beta_rel > 0.85
+}
+
+test "effects: SignalSourceCap & SpectralPolicyCap compose purely without host capabilities" {
+    let raw = generate_synthetic_edf(256u64, 4u64, 5.0, 10.0)?
+
+    let r_default = provide { InMemorySignalSourceCap(raw.clone()), DefaultHannSpectralPolicy } {
+        analyze_signal_source("demo_tremor", 0u64)?
+    }
+    assert r_default.psd.nperseg == 256u64
+    assert r_default.psd.df_hz == 1.0
+    assert std.f64.abs(r_default.psd.peak_freq_hz - 5.0) <= 1.0
+
+    let r_hires = provide { InMemorySignalSourceCap(raw), CustomHannSpectralPolicy(512u64) } {
+        analyze_signal_source("demo_tremor", 0u64)?
+    }
+    assert r_hires.psd.nperseg == 512u64
+    assert r_hires.psd.df_hz == 0.5
+    assert std.f64.abs(r_hires.psd.peak_freq_hz - 5.0) <= 0.5
+}
+
+test "effects: InMemorySignalSourceCap rejects empty source id" {
+    let raw = generate_synthetic_edf(64u64, 1u64, 5.0, 0.0)?
+    let rejected = provide { InMemorySignalSourceCap(raw), DefaultHannSpectralPolicy } {
+        try {
+            let _ = analyze_signal_source("", 0u64)?
+            false
+        } catch {
+            EdfError.SourceNotFound { .. } => true
+            e => {
+            let _ = error_code(e)
+            false
+        }
+        }
+    }
+    assert rejected
+}
+
+test "wasm bridge: edf_synth_demo, edf_inspect, edf_psd_json & retry-on-small-buffer contract" {
+    // 1. Small buffer triggers negative required length
+    let tiny: Vec<u8> = Vec.filled(16u64, 0u8)
+    let req_neg = blood_edf_wasm.edf_synth_demo(256, 2, 5000, 10000, mut tiny.items.slice_mut(0u64, 16u64))
+    assert req_neg < 0
+    let needed = (-req_neg).to_u64()
+    assert needed == 768u64 + 2u64 * 2u64 * 256u64 * 2u64
+
+    // 2. Full buffer succeeds
+    let edf_buf: Vec<u8> = Vec.filled(needed, 0u8)
+    let written = blood_edf_wasm.edf_synth_demo(256, 2, 5000, 10000, mut edf_buf.items.slice_mut(0u64, needed))
+    assert written.to_u64() == needed
+
+    // 3. edf_inspect JSON output
+    let out_insp: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n_insp = blood_edf_wasm.edf_inspect(edf_buf.view_of(), mut out_insp.items.slice_mut(0u64, 4096u64))
+    assert n_insp > 0
+    let insp_str = std.text.from_utf8_slice(out_insp.slice(0u64, n_insp.to_u64()).view_of())?
+    assert insp_str.contains("\"ok\":true")
+    assert insp_str.contains("\"format\":\"EDF\"")
+    assert insp_str.contains("\"SYNTH CH1\"")
+
+    // 4. edf_psd_json JSON output
+    let out_psd: Vec<u8> = Vec.filled(16384u64, 0u8)
+    let n_psd = blood_edf_wasm.edf_psd_json(edf_buf.view_of(), 0, 256, mut out_psd.items.slice_mut(0u64, 16384u64))
+    assert n_psd > 0
+    let psd_str = std.text.from_utf8_slice(out_psd.slice(0u64, n_psd.to_u64()).view_of())?
+    assert psd_str.contains("\"ok\":true")
+    assert psd_str.contains("\"tremorPeakHz\":5")
+    assert psd_str.contains("\"waveformPreview\":")
+
+    // 5. Corrupt input returns structured ok:false JSON without trapping
+    let junk: Vec<u8> = Vec.filled(32u64, 65u8)
+    let out_err: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let n_err = blood_edf_wasm.edf_inspect(junk.view_of(), mut out_err.items.slice_mut(0u64, 1024u64))
+    assert n_err > 0
+    let err_str = std.text.from_utf8_slice(out_err.slice(0u64, n_err.to_u64()).view_of())?
+    assert err_str.contains("\"ok\":false") && err_str.contains("TRUNCATED_FILE")
+}
+
+test "regression: waveform preview window_n strictly clamped when round(2*sr) > n_samp (10 samples @ 1.86s)" {
+    // Build a valid 1-channel, 1-record EDF with 10 samples and record_duration_sec = 1.86s:
+    // sr = 10 / 1.86 = 5.37634 Hz -> 2 * sr = 10.7527 -> floor(2*sr) == 10 == n_samp, round(2*sr) == 11 > n_samp.
+    let raw = generate_synthetic_edf(16u64, 1u64, 2.0, 0.0)?
+    // Convert 2-channel 16-sample buffer into a valid 1-channel 10-sample buffer (header 512 B + 20 B data = 532 B)
+    let buf: Vec<u8> = Vec.filled(532u64, 32u8)
+    // Fixed 256-byte header
+    overwrite_ascii(mut buf, 0u64, 8u64, "0")
+    overwrite_ascii(mut buf, 8u64, 80u64, "X X X X SYNTHETIC_REGRESSION")
+    overwrite_ascii(mut buf, 88u64, 80u64, "Startdate 01-JAN-2026 X X blood-edf")
+    overwrite_ascii(mut buf, 168u64, 8u64, "01.01.26")
+    overwrite_ascii(mut buf, 176u64, 8u64, "00.00.00")
+    overwrite_ascii(mut buf, 184u64, 8u64, "512")
+    overwrite_ascii(mut buf, 236u64, 8u64, "1")
+    overwrite_ascii(mut buf, 244u64, 8u64, "1.86")
+    overwrite_ascii(mut buf, 252u64, 4u64, "1")
+    // 1-channel signal header (offsets for ns=1: 256, 272, 352, 360, 368, 376, 384, 392, 472, 480)
+    overwrite_ascii(mut buf, 256u64, 16u64, "REG CH1")
+    overwrite_ascii(mut buf, 272u64, 80u64, "Synthetic")
+    overwrite_ascii(mut buf, 352u64, 8u64, "uV")
+    overwrite_ascii(mut buf, 360u64, 8u64, "-100")
+    overwrite_ascii(mut buf, 368u64, 8u64, "100")
+    overwrite_ascii(mut buf, 376u64, 8u64, "-32768")
+    overwrite_ascii(mut buf, 384u64, 8u64, "32767")
+    overwrite_ascii(mut buf, 392u64, 80u64, "None")
+    overwrite_ascii(mut buf, 472u64, 8u64, "10")
+    // Copy 20 bytes of deterministic sample payload from raw[768..788]
+    for i in 0u64..20u64 {
+        buf[512u64 + i] = raw[768u64 + i]
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    psd_edf_bytes_into(buf.view_of(), 0u64, 8u64, mut out)
+    let json_s = out.into_str_lossy()
+    assert json_s.contains("\"ok\":true")
+    assert json_s.contains("\"totalSamples\":10")
+
+    let wasm_out: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let n = blood_edf_wasm.edf_psd_json(buf.view_of(), 0, 8, mut wasm_out.items.slice_mut(0u64, 8192u64))
+    assert n > 0
+    let wasm_s = std.text.from_utf8_slice(wasm_out.slice(0u64, n.to_u64()).view_of())?
+    assert wasm_s.contains("\"ok\":true")
+}
