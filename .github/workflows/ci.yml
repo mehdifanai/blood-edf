@@ -57,11 +57,10 @@ jobs:
           set -euo pipefail
           blood build --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o "$RUNNER_TEMP/blood_edf.wasm"
           node bench/verify_wasm.mjs "$RUNNER_TEMP/blood_edf.wasm"
-      - name: Verify committed WASM & peer scripts
+          node bench/bench_wasm.mjs "$RUNNER_TEMP/blood_edf.wasm" 220
+      - name: Run peer sanity benchmarks (Node.js + Python)
         shell: bash
         run: |
           set -euo pipefail
-          node bench/verify_wasm.mjs docs/blood_edf.wasm
-          node bench/bench_wasm.mjs docs/blood_edf.wasm 220
           node bench/peer_node.mjs 220
           python3 bench/peer_py.py 22

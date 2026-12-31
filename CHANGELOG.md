@@ -2,6 +2,14 @@
 
 All notable changes to `blood-edf` are documented in this file.
 
+## [0.9.1] - 2026-12-31
+
+### Changed
+- Removed committed `docs/blood_edf.wasm` binary from Git tracking and ignored `.blood-db/` and `*.wasm` so the repository stays pure-source (clearing the `NATIVE_BINARY_COMMITTED` scanner finding).
+- Built and verified `blood_edf.wasm` fresh from source in GitHub Pages (`pages.yml`), CI (`ci.yml`, Linux `wasm32` build + benchmark), and Releases (`release.yml`).
+- Unified `release.yml` onto the two-job SHA-pinned matrix publishing `blood-edf-cli-linux-x64`, `blood-edf-cli-macos-arm64`, `blood_edf.wasm`, and per-platform `SHA256SUMS-*.txt` checksums.
+- Added standard CI, Blood Scan, release, WASM, and license badge row to `README.md` and updated WASM build instructions to reference freshly built `blood_edf.wasm`.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added

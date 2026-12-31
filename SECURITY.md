@@ -9,7 +9,7 @@
 ## Security Model
 
 - `blood-edf` declares `caps: []` in `package.blood`, preventing host filesystem, network, process, environment, or stdio access at compile time.
-- `docs/blood_edf.wasm` is verified in CI to contain `0` WebAssembly host imports.
+- `blood_edf.wasm` (built fresh in CI/Pages and published on Releases) is verified in CI to contain `0` WebAssembly host imports.
 - All untrusted EDF/EDF+/BDF inputs are validated with explicit integer overflow checks, channel count caps (`<= 4096`), and buffer size bounds (`<= 256 MiB`) before payload indexing.
 
 ## Reporting a Vulnerability

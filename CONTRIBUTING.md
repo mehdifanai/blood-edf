@@ -11,7 +11,7 @@ Contributions that improve EDF/EDF+/BDF specification conformance, DSP accuracy,
    blood check
    blood lint
    blood test --release
-   blood build --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_edf.wasm
-   node bench/verify_wasm.mjs docs/blood_edf.wasm
+   blood build --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o blood_edf.wasm
+   node bench/verify_wasm.mjs blood_edf.wasm
    ```
 4. **Pull Request Scope:** Open focused pull requests against `main` with regression tests (or `pkg/verify` properties) covering every behavioral change.

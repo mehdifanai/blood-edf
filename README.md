@@ -8,9 +8,18 @@
 
 # blood-edf
 
+<p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.9.1-c81634" alt="Release v0.9.1" /></a>
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/Blood-0.0.28-c81634" alt="Blood 0.0.28" /></a>
+  <a href="https://github.com/mehdifanai/blood-edf/actions/workflows/ci.yml"><img src="https://github.com/mehdifanai/blood-edf/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/mehdifanai/blood-edf/actions/workflows/blood-scan.yml"><img src="https://github.com/mehdifanai/blood-edf/actions/workflows/blood-scan.yml/badge.svg?branch=main" alt="Blood Scan" /></a>
+  <a href="https://mehdifanai.github.io/blood-edf/"><img src="https://img.shields.io/badge/WASM-0_host_imports-141312?labelColor=c81634" alt="Zero-import WASM" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-141312" alt="MIT License" /></a>
+</p>
+
 Zero-capability (`caps: []`) pure-Blood (`v0.0.28`) binary parser, synthetic generator, iterative Radix-2 FFT, and Welch Power Spectral Density (PSD) engine for **EDF**, **EDF+ (C/D)**, and **24-bit BioSemi BDF** biosignal recordings.
 
-Compiled to an **86.9 KiB (`38.6 KiB` Brotli) zero-import WebAssembly** module (`docs/blood_edf.wasm`) for 100% client-side browser inspection with zero host I/O, zero network imports, and zero PHI.
+Compiled to an **86.9 KiB (`38.6 KiB` Brotli) zero-import WebAssembly** module (`blood_edf.wasm`, built fresh in CI/Pages and published on Releases) for 100% client-side browser inspection with zero host I/O, zero network imports, and zero PHI.
 
 - **Interactive WASM Playground:** [mehdifanai.github.io/blood-edf](https://mehdifanai.github.io/blood-edf/)
 - **Architecture:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
@@ -54,8 +63,8 @@ blood build --release --opt 3 --lto full -o edf_cli examples/edf_cli.blood
 ./edf_cli
 
 # 4. Build & verify the zero-import WebAssembly artifact
-blood build --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o docs/blood_edf.wasm
-node bench/verify_wasm.mjs docs/blood_edf.wasm
+blood build --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o blood_edf.wasm
+node bench/verify_wasm.mjs blood_edf.wasm
 ```
 
 ### Library Example (Pure Blood)
@@ -82,7 +91,7 @@ Identical 10-second, 2-channel, 256 Hz synthetic EDF (`11,008` B) → strict par
 | Implementation | Target / Runtime | Median | p95 | Throughput | Notes |
 |---|---|---:|---:|---:|---|
 | **`blood-edf` Native** | `blood bench -O3` | **32.87 µs** | 33.44 µs | **30,424 ops/s** | Pure Blood, `caps: []`, 4.4 MiB RSS |
-| **`blood-edf` WASM** | `docs/blood_edf.wasm` (V8) | **66.48 µs** | 81.16 µs | **15,043 ops/s** | 86.9 KiB raw (`38.6 KiB` br), `0` imports, includes JSON output |
+| **`blood-edf` WASM** | `blood_edf.wasm` (V8) | **66.48 µs** | 81.16 µs | **15,043 ops/s** | 86.9 KiB raw (`38.6 KiB` br), `0` imports, includes JSON output |
 | **Node.js V8 JS** | `bench/peer_node.mjs` | **74.53 µs** | 78.47 µs | **13,417 ops/s** | Warmed `Float64Array` JIT, no JSON encoding |
 | **Python 3 stdlib** | `bench/peer_py.py` | **3,229.10 µs** | 3,280.82 µs | **310 ops/s** | Pure Python stdlib (`struct` + `math`) |
 
