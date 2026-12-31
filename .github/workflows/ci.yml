@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  blood-check-test-and-wasm:
+  blood-check-and-test:
     strategy:
       fail-fast: false
       matrix:
@@ -50,12 +50,17 @@ jobs:
           blood test --release
           blood build --release --opt 3 --lto full -o "$RUNNER_TEMP/edf_cli" examples/edf_cli.blood
           "$RUNNER_TEMP/edf_cli"
-      - name: Verify zero-import WASM build & peer scripts
+      - name: Rebuild zero-import WASM from source (Linux LLVM wasm32)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           blood build --opt z --lto full --target wasm32-unknown-unknown --emit cdylib -o "$RUNNER_TEMP/blood_edf.wasm"
           node bench/verify_wasm.mjs "$RUNNER_TEMP/blood_edf.wasm"
+      - name: Verify committed WASM & peer scripts
+        shell: bash
+        run: |
+          set -euo pipefail
           node bench/verify_wasm.mjs docs/blood_edf.wasm
           node bench/bench_wasm.mjs docs/blood_edf.wasm 220
           node bench/peer_node.mjs 220
