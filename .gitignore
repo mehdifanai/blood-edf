@@ -1,5 +1,7 @@
 # Blood store & build outputs
 .blood/
+.blood-db/
+*.wasm
 *.exe
 *.pdb
 *.obj
